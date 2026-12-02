@@ -39,10 +39,42 @@ models:
     num_leaves: [15, 31, 63, 127]
     min_child_samples: [50, 100, 200, 400]
     reg_lambda: [0.1, 1.0, 3.0, 10.0]
+  # Logistic regression (src/icu_forecast/models/logistic.py); M4/M5 baseline is L2, C=1, no
+  # weighting, lbfgs -- identical to V1 in M5_Logistic_Tuning_final.ipynb.
+  logistic:
+    penalty: l2
+    C: 1.0
+    weight: none        # none | balanced | positive10
+    solver: lbfgs
+    l1_ratio: null
+    max_iter: 1000
+  # M5: logistic regression hyperparameter search (src/icu_forecast/models/tune.py --model
+  # logistic), same train-only 5-fold CV protocol as lgbm_tuning above. Grid follows
+  # M5_Logistic_Tuning_final.ipynb exactly: L2 (5 C values x 3 class weights), L1 (3 C values x 2
+  # class weights), Elastic Net (2 C values x 2 mixing ratios x 2 class weights) = 29 settings.
+  # All 29 are tried -- small enough to search in full, no random sampling needed.
+  logistic_tuning:
+    primary_label: y_24h
+    select_by: pr_auc
+    # max_iter for every candidate except the M4-baseline setting itself. Lowered from 3000: the
+    # slow settings (weight=balanced especially) were hitting the full 3000-iteration budget
+    # without converging, taking 1000s+ seconds each at full data scale; capping the budget bounds
+    # the worst case without slowing down settings that already converge quickly.
+    expanded_max_iter: 500
+    l2:
+      C: [0.01, 0.1, 1, 10, 100]
+      weight: [none, positive10, balanced]
+    l1:
+      C: [0.01, 0.1, 1]
+      weight: [none, balanced]
+    elasticnet:
+      C: [0.1, 1]
+      l1_ratio: [0.25, 0.75]
+      weight: [none, balanced]
 split:
-  train: 0.6
-  val: 0.2
-  test: 0.2
+  train: 0.7
+  val: 0.15
+  test: 0.15
 
 cohort:
   readmit_window_days: 365
