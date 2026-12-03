@@ -11,12 +11,7 @@ This project develops a predictive model that scores each ward patient's short-t
 > **For frequently admitted inpatients, can we predict the risk of unplanned ICU transfer within short-term windows (24 and 48 hours), and how much operational and clinical value does a clinical watchlist provide when it flags the 10% of cases with the highest predicted risk?**
 
 ### Intended Users
-<<<<<<< HEAD
 - **Rapid Response Teams & Ward Clinicians:** Utilize the patient-level risk watchlist to identify rapidly decompensating frequent admitters up to 24 hours prior to acute failure for timely bedside intervention.
-=======
-- **Primary Users (Rapid Response Teams & Ward Clinicians):** Use the patient-level 24h/48h risk watchlist to identify rapidly decompensating frequent admitters ahead of acute failure, for timely bedside intervention.
-- **Secondary Users (Hospital Operation Managers & Bed Coordinators):** Use the same patient-level risk scores, aggregated across the ward, to anticipate near-term ICU bed demand and proactively adjust nursing rosters, respiratory equipment, and elective surgical schedules.
->>>>>>> 5a78272e8220ca7e3ad239476b38b6855f9c7ce1
 
 ---
 
@@ -76,6 +71,10 @@ scipy>=1.10.0
 matplotlib>=3.7.0
 seaborn>=0.12.0
 streamlit>=1.25.0
+pyyaml==6.0.1
+joblib==1.4.2
+pytest==8.3.3
+-e .
 ```
 
 ---
@@ -101,27 +100,73 @@ jupyter nbconvert --to notebook --execute --inplace notebooks/02_pca.ipynb
 
 ```
 
-### Step 3: Baseline Models (validation split)
-** Now we have features.csv and features.parquet, let's train with LGBM: 
+### Step 3: M4 Baseline Models (5-fold CV on train + val)
 
 ```bash
-
-python -m icu_forecast.models.train
-
-python -m icu_forecast.models.knn --cv --label y_24h
+python -m icu_forecast.models.train                    # LightGBM
+python -m icu_forecast.models.train --model logistic   # logistic regression
+python -m icu_forecast.models.knn --cv --label y_24h   # k-NN
 python -m icu_forecast.models.knn --cv --label y_48h
-
-
 ```
 
-All models are fitted on the training split and scored on validation; `--test` (reference,
-logreg) also scores the held-out test split and is meant for the final evaluation only.
+Folds are grouped by patient and stratified by transfer, so no patient appears in two folds.
+The test split is never read. Per-fold tables are written to `reports/tables/`.
 
 `models/knn.py` notes:
 
-- By default it uses about 20,000 training and 20,000 validation snapshots (whole patients,
-  `train_curve_n`); `--full` uses the full splits.
+- By default it uses samples of about 20,000 training snapshots (whole patients,
+  `models.knn.cv_train_n`). The held-out CV fold is always scored in full. `--full` uses every row.
 
+### Step 4: M5 Hyperparameter Tuning (training split only)
+
+```bash
+python -m icu_forecast.models.tune --model lgbm
+python -m icu_forecast.models.tune --model logistic
+python -m icu_forecast.models.tune --model knn
+```
+
+Two-stage protocol, the same for all three models:
+
+1. **Selection:** patient-grouped, transfer-stratified 5-fold CV on the **training split only**.
+   Each setting is ranked by mean PR-AUC on `y_24h` (`select_by: pr_auc`).
+2. **Check:** the M4 baseline setting and the selected setting are each fit once on the full
+   training split and scored once on the **validation split**, for `y_24h` and `y_48h`, next to
+   a reference model.
+
+The test split is not read; it is locked until the final evaluation (M6). Outputs go to
+`results/` (git-ignored): `m5_*comparison.csv`, `m5_*tuning_log.csv`,
+`m5_*validation_curve.csv` and `m5_*val_predictions.csv`. The validation-curve figures go to
+`reports/figures/`, and are used to check training vs CV scores for overfitting.
+
+### Step 5: M5 Figures (validation split)
+
+```bash
+python -m icu_forecast.models.confusion --model lgbm
+python -m icu_forecast.models.confusion --model logistic
+python -m icu_forecast.models.confusion --model knn
+python -m icu_forecast.models.confusion --model lgbm --threshold 0.5      # optional fixed-threshold version
+python -m icu_forecast.models.curves                  # PR and ROC curves, all models
+```
+
+By default the confusion matrices use the operating point with the highest precision at recall ≥ 0.30.
+`curves.py` needs all three `m5_*val_predictions.csv` files from Step 4.
+
+The results and their interpretation are summarised in
+[`reports/m5_results_summary.md`](reports/m5_results_summary.md).
+
+### Step 6: Leakage Tests
+
+```bash
+pytest tests/test_no_leakage.py
+```
+
+The tests check, among other things, that the train/val/test splits share no patient and that
+the M5 tuning folds contain only training-split patients. They need `data/processed/split.csv`
+and the cohort parquet from Step 2. If pytest stops with an `INTERNALERROR` caused by
+the root `code/` folder shadowing Python's standard `code` module, run
+`pytest -p no:debugging tests/test_no_leakage.py`.
+
+---
 
 ## 5. Repository structure
 
@@ -129,7 +174,7 @@ logreg) also scores the held-out test split and is meant for the final evaluatio
 .
 ├── README.md                 # this file
 ├── LICENSE                   # MIT license for the code
-├── config.yaml               # all paths, seed, split ratios, cohort and feature settings
+├── config.yaml               # all paths, seed, split ratios, cohort, feature and model settings
 ├── pyproject.toml            # package metadata (installs src/icu_forecast)
 ├── requirements.txt          # pinned dependencies
 │
@@ -139,49 +184,49 @@ logreg) also scores the held-out test split and is meant for the final evaluatio
 │   ├── split.py              # patient-level stratified train/val/test split
 │   ├── features.py           # 08:00 snapshots, 24 h / 48 h labels, 96 features
 │   ├── prepare.py            # imputation, scaling, encoding fitted on train only
-<<<<<<< HEAD
-│   └── export_csv.py         # exports processed parquet files to CSV
-│   └── models/               # baseline models (run with python -m icu_forecast.models.<module>)
-│       ├── knn.py            # k-NN classifier: knn.ipynb steps on prepare.py features and split
-│       └── knn.py            # k-NN classifier: knn.ipynb steps on prepare.py features and split
-│
-├── code/                     # earlier copy of the pipeline scripts (superseded by src/)
-=======
 │   ├── export_csv.py         # exports processed parquet files to CSV
 │   └── models/
-│       ├── train.py          # M4: the one command -- 5-fold patient-grouped CV for LightGBM
-│       ├── knn.py            # k-NN classifier: knn.ipynb steps on prepare.py features and split
-│       ├── lgbm.py           # LightGBM fit/plot helpers, used by train.py
-│       └── evaluate.py       # shared discrimination/watchlist metrics
->>>>>>> 5a78272e8220ca7e3ad239476b38b6855f9c7ce1
+│       ├── train.py          # M4: 5-fold patient-grouped CV for LightGBM / logistic regression
+│       ├── knn.py            # M4: k-NN classifier (knn.ipynb steps on the pipeline) and its CV
+│       ├── lgbm.py           # LightGBM fit/plot helpers
+│       ├── logistic.py       # logistic regression fit and preprocessing helpers
+│       ├── evaluate.py       # shared discrimination/watchlist metrics
+│       ├── tune.py           # M5: training-only CV tuning + one validation check (lgbm/logistic/knn)
+│       ├── confusion.py      # M5: confusion matrices on the validation split
+│       └── curves.py         # M5: PR and ROC curves on the validation split
+│
+├── tests/
+│   └── test_no_leakage.py    # patient-overlap checks for the splits and the CV / tuning folds
+│
+├── code/                     # earlier copy of the pipeline scripts (superseded by src/)
 │
 ├── notebooks/
 │   ├── 01_eda.ipynb          # exploratory data analysis
 │   ├── 02_pca.ipynb          # PCA on the routine lab panel
-│   └── 03_logres.ipynb       # Logistic regression model
+│   ├── 03_logres.ipynb       # logistic regression model
+│   ├── 03_logres_tuning_v1.ipynb   # logistic regression tuning experiments
+│   └── 03_logres_tuning_v2.ipynb
 │
 ├── sql/
 │   └── 01_pipeline_validation.sql   # SQL cross-check of the cohort definition
 │
 ├── reports/
-│   ├── IE7275_GroupA_Project_Proposal_M3.pdf   # milestone report (.doc source alongside)
-│   ├── IE7275_GroupA_Project_Proposal_M4.pdf   # milestone report (.doc source alongside)
+│   ├── IE7275_GroupA_Project_Proposal_M*.pdf   # milestone reports (.doc sources alongside)
 │   ├── data_pipeline.md      # before/after counts for every pipeline step
-│   ├── tables/                # M4: committed result tables (small CSVs, not gitignored)
-│   │   └── lgbm_5fold_cv.csv  # per-fold and mean +/- std metrics from models/train.py
+│   ├── m5_results_summary.md # M5 tuning, overfitting, confusion matrix and curve results
+│   ├── tables/               # committed result tables (small CSVs)
+│   │   ├── lgbm_5fold_cv.csv              # per-fold and mean +/- std metrics from models/train.py
+│   │   └── knn_fold_metrics_<label>.csv   # per-fold k-NN CV metrics from models/knn.py --cv
 │   └── figures/              # figures used in the reports
 │
-<<<<<<< HEAD
-├── artifacts/                # not tracked by Git; model outputs
+├── results/                  # not tracked by Git; M5 tuning logs, comparisons, val predictions
+├── artifacts/                # not tracked by Git; trained models and preprocessors (.joblib, .json)
 │   └── knn/<label>/          # knn.py results for y_24h / y_48h
-=======
-├── artifacts/                 # not tracked by Git; trained models (.joblib), rebuilt by models/train.py
->>>>>>> 5a78272e8220ca7e3ad239476b38b6855f9c7ce1
 │
 └── data/                     # not tracked by Git; created locally
     ├── raw/                  # original MIMIC-IV files (read-only)
-    ├── processed/            # parquet outputs of the pipeline
-    └── processed_csv/        # CSV export (step 5)
+    ├── processed/            # parquet outputs of the pipeline and split.csv
+    └── processed_csv/        # CSV export (Step 2, export_csv.py)
 ```
 
 ## 6. License
