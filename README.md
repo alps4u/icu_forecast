@@ -151,9 +151,6 @@ python -m icu_forecast.models.curves                  # PR and ROC curves, all m
 By default the confusion matrices use the operating point with the highest precision at recall ≥ 0.30.
 `curves.py` needs all three `m5_*val_predictions.csv` files from Step 4.
 
-The results and their interpretation are summarised in
-[`reports/m5_results_summary.md`](reports/m5_results_summary.md).
-
 ### Step 6: Leakage Tests
 
 ```bash
