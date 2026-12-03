@@ -1,7 +1,7 @@
 """M5 leakage checks: no record in more than one split, no code reads the test split, and the
-cross-validation folds used by train.py / knn.py never draw on test-split patients.
+cross-validation folds used by train.py / knn.py / tune.py never draw on test-split patients.
 
-Requires data/processed/split.csv and features.parquet (run the pipeline first; see README).
+Requires data/processed/split.csv and cohort.parquet (run the pipeline first; see README).
 
 Run: pytest tests/test_no_leakage.py
 """
@@ -13,7 +13,7 @@ import pandas as pd
 import pytest
 
 from icu_forecast.config import ROOT, load_config
-from icu_forecast.models.train import patient_fold_assignment
+from icu_forecast.models.train import patient_fold_assignment, train_only_fold_assignment  # Cho: tuning folds check
 
 SRC = ROOT / "src" / "icu_forecast"
 # split.py is where the "test" label is assigned; it does not train on it.
@@ -50,6 +50,14 @@ def test_cv_folds_partition_the_pool_disjointly(cfg):
     pool = patient_fold_assignment(cfg, n_splits)
     assert pool.subject_id.is_unique, "a patient must not appear in more than one fold"
     assert set(pool.fold.unique()) == set(range(n_splits))
+
+
+def test_tuning_folds_use_only_training_split_patients(cfg, split): 
+    """no val patient(the stage-2 held-out check) and no test patient (locked until M6)."""
+    fold_ids = set(train_only_fold_assignment(cfg, cfg["models"]["cv_folds"]).subject_id)
+    no_train_ids = set(split.loc[split.split != "train", "subject_id"])
+    shared = fold_ids & no_train_ids
+    assert not shared, f"{len(shared)} val/test patient(s) in the tuning folds"
 
 
 def test_no_source_file_selects_the_test_split():

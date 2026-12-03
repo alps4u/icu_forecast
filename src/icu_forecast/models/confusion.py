@@ -6,12 +6,12 @@ policy -- the latter is the metric M4's feedback flagged as structurally capped 
 success threshold at this project's prevalence (<2%), which is exactly why precision_at_recall30
 replaced it; reusing that convention here would quietly reintroduce the same problem.
 
-Reads results/m5_val_predictions.csv (--model lgbm) or results/m5_logistic_val_predictions.csv
-(--model logistic), written by tune.py. Requires the <model>_m4_baseline column for both
-horizons; rerun tune.py --model <model> first if the secondary-horizon baseline column is
-missing.
+Reads results/m5_val_predictions.csv (--model lgbm), results/m5_logistic_val_predictions.csv
+(--model logistic) or results/m5_knn_val_predictions.csv (--model knn), written by tune.py.
+Requires the <model>_m4_baseline column for both horizons; rerun tune.py --model <model> first
+if the secondary-horizon baseline column is missing.
 
-Run: python -m icu_forecast.models.confusion [--model lgbm|logistic]
+Run: python -m icu_forecast.models.confusion [--model lgbm|logistic|knn]
 """
 
 import argparse
@@ -22,6 +22,16 @@ import pandas as pd
 from sklearn.metrics import confusion_matrix, precision_recall_curve
 
 from icu_forecast.config import ROOT
+
+# Cho: tune.py's stage-2 prediction file per --model. A mapping, not "lgbm else logistic", so that
+# Cho: --model knn reads its own file instead of falling through to the logistic one.
+PREDICTIONS = {
+    "lgbm": "m5_val_predictions.csv",
+    "logistic": "m5_logistic_val_predictions.csv",
+    "knn": "m5_knn_val_predictions.csv",
+}
+# Cho: names shown in the panel titles (args.model.upper() would print "KNN" instead of "k-NN").
+DISPLAY = {"lgbm": "LGBM", "logistic": "LOGISTIC", "knn": "k-NN"}
 
 
 def threshold_at_recall(y: np.ndarray, p: np.ndarray, recall_target: float = 0.30) -> float:
@@ -77,15 +87,17 @@ def plot_confusion_grid(rows: list[dict], path, fixed_threshold: float | None = 
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--model", choices=["lgbm", "logistic"], default="lgbm")
+    parser.add_argument("--model", choices=list(PREDICTIONS), default="lgbm")  # Cho: lgbm | logistic | knn
     parser.add_argument("--threshold", type=float, default=None,
                         help="fixed cutoff (e.g. 0.5) instead of the recall>=0.30 operating point")
     args = parser.parse_args(argv)
 
+    # Cho: column names are p_<model>_m4_baseline[_y_48h] / p_<model>_m5_tuned_<label> for every
+    # Cho: model (tune._write_outputs), so the model name doubles as the column prefix, k-NN included.
     prefix = args.model
-    preds_path = ROOT / "results" / (
-        "m5_val_predictions.csv" if args.model == "lgbm" else "m5_logistic_val_predictions.csv")
+    preds_path = ROOT / "results" / PREDICTIONS[args.model]
     df = pd.read_csv(preds_path)
+    name = DISPLAY[args.model]
 
     base_24h = f"p_{prefix}_m4_baseline"
     base_48h = f"p_{prefix}_m4_baseline_y_48h"
@@ -102,10 +114,10 @@ def main(argv=None) -> None:
          "p": df["p_reference"].to_numpy(), "always_negative": True},
         {"title": "y_48h: Reference (always no-transfer)", "y": df.y_48h.to_numpy(),
          "p": df["p_reference"].to_numpy(), "always_negative": True},
-        {"title": f"y_24h: {args.model.upper()} M4 baseline", "y": df.y_24h.to_numpy(), "p": df[base_24h].to_numpy()},
-        {"title": f"y_48h: {args.model.upper()} M4 baseline", "y": df.y_48h.to_numpy(), "p": df[base_48h].to_numpy()},
-        {"title": f"y_24h: {args.model.upper()} M5 tuned", "y": df.y_24h.to_numpy(), "p": df[tuned_24h].to_numpy()},
-        {"title": f"y_48h: {args.model.upper()} M5 tuned", "y": df.y_48h.to_numpy(), "p": df[tuned_48h].to_numpy()},
+        {"title": f"y_24h: {name} M4 baseline", "y": df.y_24h.to_numpy(), "p": df[base_24h].to_numpy()},
+        {"title": f"y_48h: {name} M4 baseline", "y": df.y_48h.to_numpy(), "p": df[base_48h].to_numpy()},
+        {"title": f"y_24h: {name} M5 tuned", "y": df.y_24h.to_numpy(), "p": df[tuned_24h].to_numpy()},
+        {"title": f"y_48h: {name} M5 tuned", "y": df.y_48h.to_numpy(), "p": df[tuned_48h].to_numpy()},
     ]
     suffix = "" if args.threshold is None else f"_t{int(round(args.threshold * 100)):03d}"
     fig_path = ROOT / "reports" / "figures" / f"fig_m5_{args.model}_confusion_matrices{suffix}.png"

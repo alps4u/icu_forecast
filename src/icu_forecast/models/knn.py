@@ -1,7 +1,7 @@
 """k-NN classifier for 24h / 48h ward-to-ICU transfer: knn.ipynb rewritten on the project pipeline.
 
 Metric: accuracy is reported as in the notebook, but with 1-2% positives "never transfer" already
-scores ~98%, so k is chosen by models.knn.select_by (ROC-AUC; or --select-by), from predict_proba.
+scores ~98%, so k is chosen by models.knn.select_by (or --select-by), from predict_proba.
 
 Settings: the models.knn block of config.yaml (metric, k_grid, weights, select_by, cv_train_n);
 --k overrides k_grid.
@@ -44,6 +44,7 @@ def knn_pipeline(numeric, categorical, k, metric="euclidean", weights="distance"
     pre = build_preprocessor(numeric, categorical)
     return Pipeline([("pre", pre), ("knn", KNeighborsClassifier(n_neighbors=k, metric=metric, weights=weights, n_jobs=-1))])
 
+
 def sample_patients(df: pd.DataFrame, n: int, seed: int) -> pd.DataFrame:
     """About n snapshots, taking whole patients at random; n <= 0 keeps everything."""
     if n <= 0 or len(df) <= n:
@@ -55,6 +56,37 @@ def sample_patients(df: pd.DataFrame, n: int, seed: int) -> pd.DataFrame:
     keep = sizes.index[sizes.cumsum() <= n]
     return df[df.subject_id.isin(keep)]
 
+
+def fit_rows(groups, fit_n: int, seed: int) -> np.ndarray | None:
+    """Row positions a k-NN is fit on, for models.tune (--model knn): None (every row, the same
+    training rows LightGBM sees) when fit_n is 0 or covers them all, else about fit_n rows
+    sampled by whole patients (groups = subject_id), the same grouping as the folds."""
+    groups = np.asarray(groups)
+    if not fit_n or len(groups) <= fit_n:
+        return None
+    frame = pd.DataFrame({"subject_id": groups})  # Cho: RangeIndex, so index = row position
+    return sample_patients(frame, fit_n, seed).index.to_numpy()
+
+
+def proba_from_neighbors(dist: np.ndarray, idx: np.ndarray, y_fit: np.ndarray, k: int,
+                         weights: str) -> np.ndarray:
+    """P(y = 1) of KNeighborsClassifier(n_neighbors=k, weights=weights), from one
+    NearestNeighbors.kneighbors(n_neighbors >= k) result. kneighbors sorts each row's neighbours
+    by distance, so its first k columns are the k nearest: one neighbour search serves every
+    k <= its n_neighbors and both weights (models.tune --model knn searches once per fold)."""
+    # Cho: y_fit = labels of the rows the search was fit on; idx indexes into them
+    d, yy = dist[:, :k], y_fit[idx[:, :k]]
+    if weights == "uniform":
+        return yy.mean(axis=1)
+    # Cho: weights="distance", as sklearn's _get_weights: 1 / distance, except that a row with any
+    # Cho: zero-distance neighbour uses only those neighbours, each with weight 1
+    with np.errstate(divide="ignore"):
+        w = 1.0 / d
+    inf = np.isinf(w)
+    rows = inf.any(axis=1)
+    w[rows] = inf[rows]
+    return (w * yy).sum(axis=1) / w.sum(axis=1)
+
 def main(argv=None) -> None:  
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--label", choices=LABELS, default="y_24h", help="target (the notebook's TARGET)")
@@ -65,7 +97,7 @@ def main(argv=None) -> None:
                         help="default models.knn.select_by")  # Cho: default from config.yaml (roc_auc)
     parser.add_argument("--cv", action="store_true", help="also run the grouped k-fold CV over k on train + val")
     parser.add_argument("--full", action="store_true",
-                        help="use every row (full splits, full CV training folds) instead of cv_train_n samples")  # Cho:
+                        help="use every row (full splits, full CV training folds) instead of cv_train_n samples")  
     args = parser.parse_args(argv)  
 
     cfg = load_config()
@@ -176,7 +208,7 @@ def main(argv=None) -> None:
         print(f"\nCV with metric={cv_metric}, weights={cv_weights}")
         # Cho: LightGBM's folds (train.patient_fold_assignment) on the full train + val pool (test never read)
         n_splits = cfg["models"]["cv_folds"]  
-        pool = df.merge(patient_fold_assignment(cfg, n_splits), on="subject_id", how="inner")  # Cho:
+        pool = df.merge(patient_fold_assignment(cfg, n_splits), on="subject_id", how="inner") 
         preds = pool[["subject_id", "hadm_id", "snapshot_time", "fold", TARGET]].copy()  # Cho: validation predictions
         cv_n = 0 if args.full else kcfg["cv_train_n"]  # Cho: CV training sample size, every row with --full
         cv_rows, fold_rows = [], []     # Cho: fold_rows = validation metrics per fold and k

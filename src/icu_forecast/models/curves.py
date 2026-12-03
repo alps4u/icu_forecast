@@ -1,10 +1,10 @@
-"""M5: PR curves and ROC curves for all five models (Reference, LightGBM M4 baseline, LightGBM
-M5 tuned, Logistic M4 baseline, Logistic M5 tuned), for both y_24h and y_48h, on the held-out
-validation split.
+"""M5: PR curves and ROC curves for all seven models (Reference, LightGBM M4 baseline, LightGBM
+M5 tuned, Logistic M4 baseline, Logistic M5 tuned, k-NN M4 baseline, k-NN M5 tuned), for both
+y_24h and y_48h, on the held-out validation split.
 
-Reads results/m5_val_predictions.csv (LightGBM + Reference) and
-results/m5_logistic_val_predictions.csv (logistic), merged on patient/snapshot identity.
-Both files must already have both horizons' M4-baseline columns (p_*_m4_baseline and
+Reads results/m5_val_predictions.csv (LightGBM + Reference), results/m5_logistic_val_predictions.csv
+(logistic) and results/m5_knn_val_predictions.csv (k-NN), merged on patient/snapshot identity.
+All files must already have both horizons' M4-baseline columns (p_*_m4_baseline and
 p_*_m4_baseline_y_48h) -- see models/tune.py and the one-off patch scripts used to backfill
 these if a run predates the fix.
 
@@ -25,14 +25,29 @@ MODELS = [
     ("LightGBM, M5 tuned", "p_lgbm_m5_tuned_y_24h", "p_lgbm_m5_tuned_y_48h"),
     ("Logistic, M4 baseline", "p_logistic_m4_baseline", "p_logistic_m4_baseline_y_48h"),
     ("Logistic, M5 tuned", "p_logistic_m5_tuned_y_24h", "p_logistic_m5_tuned_y_48h"),
+    # Cho: k-NN columns as written by tune.py --model knn (same p_<model>_* naming as the others)
+    ("k-NN, M4 baseline", "p_knn_m4_baseline", "p_knn_m4_baseline_y_48h"),
+    ("k-NN, M5 tuned", "p_knn_m5_tuned_y_24h", "p_knn_m5_tuned_y_48h"),
 ]
+
+# Cho: tune.py's stage-2 prediction files; the first one also carries p_reference and the labels.
+PREDICTION_FILES = ["m5_val_predictions.csv", "m5_logistic_val_predictions.csv", "m5_knn_val_predictions.csv"]
 
 
 def load_combined() -> pd.DataFrame:
-    lgbm = pd.read_csv(ROOT / "results" / "m5_val_predictions.csv")
-    logistic = pd.read_csv(ROOT / "results" / "m5_logistic_val_predictions.csv")
-    logistic_only = [c for c in logistic.columns if c not in lgbm.columns or c in ID_COLS]
-    df = lgbm.merge(logistic[logistic_only], on=ID_COLS, how="inner")
+    # Cho: merge every file in turn, as the LightGBM + logistic merge did before; columns already
+    # Cho: present (p_reference, y_24h, y_48h) are taken from the first file only, not duplicated.
+    frames = [pd.read_csv(ROOT / "results" / name) for name in PREDICTION_FILES]
+    df = frames[0]
+    for other in frames[1:]:
+        new_cols = [c for c in other.columns if c not in df.columns or c in ID_COLS]
+        df = df.merge(other[new_cols], on=ID_COLS, how="inner")
+    # Cho: the inner merge would silently drop rows if one file covers fewer val snapshots (e.g. a
+    # Cho: tune.py --sample dry run), so every file must cover the same rows.
+    sizes = {name: len(f) for name, f in zip(PREDICTION_FILES, frames)}
+    if len(set(sizes.values())) != 1 or len(df) != len(frames[0]):
+        raise SystemExit(f"prediction files cover different validation rows {sizes}, merged {len(df):,} -- "
+                         f"rerun tune.py for every model on the full data")
     missing = [col for _, c24, c48 in MODELS for col in (c24, c48) if col not in df.columns]
     if missing:
         raise SystemExit(f"missing columns: {sorted(set(missing))} -- backfill both horizons' "
