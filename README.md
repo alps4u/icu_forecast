@@ -163,6 +163,68 @@ and the cohort parquet from Step 2. If pytest stops with an `INTERNALERROR` caus
 the root `code/` folder shadowing Python's standard `code` module, run
 `pytest -p no:debugging tests/test_no_leakage.py`.
 
+### Step 7: Dashboard (watchlist, patient detail, recommendation chatbot)
+
+A Streamlit dashboard (`dashboard/app/`) over the fitted LightGBM models: a morning watchlist,
+a per-patient risk trajectory and driver view, and a chatbot (Gemini) that explains a
+hand-entered patient's score. It only reads model outputs -- it never trains.
+
+**Prerequisite: processed data.** The dashboard reads `data/processed/*.parquet`, not the raw
+MIMIC-IV files directly. **If that directory is empty** (`ls data/processed`), **run Step 2**
+above first (`clean` -> `split` -> `features` -> `prepare`), which **needs the raw files from Step 1** under `data/raw/`.
+
+```bash
+pip install -r requirements.txt
+pip install -r dashboard/requirements.txt   # streamlit, plotly, google-genai
+
+python -m icu_forecast.models.score         # fits both horizons once, writes artifacts/lgbm/
+
+cd dashboard
+streamlit run app/dashboard.py
+```
+
+`models/score.py` fits one LightGBM model per horizon on the full training split (M4-baseline
+hyperparameters, `config.yaml`'s `models.lgbm`) and scores it once on the validation split --
+the same fit-once/score-once pattern as `models/tune.py`'s stage 2. It writes, under
+`artifacts/lgbm/` (git-ignored, reproducible from `src/` + `data/`): `categories.json`
+(feature spec), `val_predictions.parquet`, and `<label>/model.joblib` + `<label>/threshold.json`
+per horizon.
+
+**Gemini API key (optional, only for the Recommendation page's chat).** The risk score itself
+always comes from the LightGBM models, never from Gemini -- the rest of the dashboard
+(Watchlist, Patient detail, and scoring on the Recommendation page) works without this.
+
+1. Get a free API key at [aistudio.google.com/app/apikey](https://aistudio.google.com/app/apikey)
+   (sign in with a Google account, click "Create API key").
+2. Copy the template: `cp dashboard/.streamlit/secrets.toml.example dashboard/.streamlit/secrets.toml`
+   (Windows: `copy` instead of `cp`).
+3. Open `dashboard/.streamlit/secrets.toml` and paste the key:
+   ```toml
+   GEMINI_API_KEY = "your-api-key-here"
+   ```
+4. (Optional) pick a different Gemini model than the default by uncommenting and editing:
+   ```toml
+   GEMINI_MODEL = "gemini-3.5-flash-lite"   # this is the current default (app/recommend.py)
+   ```
+   Change this if Google retires the default model again (the Gemini API returns a 404 naming
+   its replacement when that happens) or if you want a different one.
+5. Restart `streamlit run app/dashboard.py` (or accept its "Source file changed" rerun prompt).
+
+`secrets.toml` is git-ignored -- never commit a real key. Vertex AI is also supported as an
+alternative to an API key; see the commented-out option in `secrets.toml.example`.
+
+Whatever is entered on the Recommendation page is sent to Google's Gemini API -- do not enter
+real MIMIC-IV patient data there unless your Gemini setup is covered by the PhysioNet data use
+agreement.
+
+The **Patient detail** page's admission-history view also reads raw `hosp/admissions.csv.gz`
+and `hosp/d_icd_diagnoses.csv.gz` (for admission/discharge detail and diagnosis titles), so it
+needs the full raw MIMIC-IV download under `data/raw/`, not only the processed outputs. Without
+it, that one page errors; Watchlist and Recommendation don't need the raw files.
+
+Per the MIMIC-IV data use agreement, run this dashboard locally only -- never deploy it to a
+public host.
+
 ---
 
 ## 5. Repository structure
@@ -190,7 +252,22 @@ the root `code/` folder shadowing Python's standard `code` module, run
 │       ├── evaluate.py       # shared discrimination/watchlist metrics
 │       ├── tune.py           # M5: training-only CV tuning + one validation check (lgbm/logistic/knn)
 │       ├── confusion.py      # M5: confusion matrices on the validation split
-│       └── curves.py         # M5: PR and ROC curves on the validation split
+│       ├── curves.py         # M5: PR and ROC curves on the validation split
+│       └── score.py          # fits the final LightGBM models, writes artifacts/lgbm/ for the dashboard
+│
+├── dashboard/                 # Streamlit app: watchlist, patient detail, recommendation chatbot
+│   ├── requirements.txt      # streamlit, plotly, google-genai (on top of requirements.txt)
+│   ├── .streamlit/
+│   │   └── secrets.toml.example   # copy to secrets.toml and add a Gemini API key (git-ignored)
+│   ├── assets/                # logo images
+│   └── app/
+│       ├── dashboard.py      # entry point: streamlit run app/dashboard.py (from dashboard/)
+│       ├── common.py         # shared loaders, labels, model helpers (reads artifacts/lgbm/)
+│       ├── recommend.py      # scores a hand-entered patient, calls the Gemini API
+│       └── pages/
+│           ├── watchlist.py        # ranked morning census, flagged by watchlist threshold
+│           ├── patient_detail.py   # risk trajectory, drivers, lab trends for one admission
+│           └── recommendation.py   # patient form + Gemini chat
 │
 ├── tests/
 │   └── test_no_leakage.py    # patient-overlap checks for the splits and the CV / tuning folds

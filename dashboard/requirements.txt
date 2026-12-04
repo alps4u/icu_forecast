@@ -1,0 +1,10 @@
+# Extra dependencies for the Streamlit dashboard (dashboard/app/).
+# Install the project's own requirements.txt first (from the repository root), then this file:
+#   pip install -r requirements.txt
+#   pip install -r dashboard/requirements.txt
+#
+# Floor versions, not pins: the dashboard uses newer Streamlit APIs (st.navigation, st.Page,
+# st.pills, the width="stretch" argument), so an older Streamlit will not run it.
+streamlit>=1.40.0
+plotly>=5.24.0
+google-genai>=1.2.0

@@ -19,3 +19,6 @@ __pycache__/
 
 # notebook checkpoints
 .ipynb_checkpoints/
+
+# dashboard: real secrets (Gemini API key etc.), never commit -- secrets.toml.example is kept
+dashboard/.streamlit/secrets.toml
