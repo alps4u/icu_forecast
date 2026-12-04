@@ -27,6 +27,22 @@ models:
     weights: [uniform, distance]
     select_by: roc_auc
     cv_train_n: 20000
+    baseline_k: 400
+    baseline_weights: distance  
+  # M5: LightGBM hyperparameter search (src/icu_forecast/models/tune.py), same 5-fold
+  # patient-grouped CV as models.lgbm above. Every other models.lgbm setting (n_estimators,
+  # subsample, colsample_bytree, early stopping, ...) stays fixed at its M4 value; only the four
+  # hyperparameters below vary, so a setting is the combination of one value from each list.
+  knn_tuning:
+    primary_label: y_24h   # same as lgbm_tuning: tuned on y_24h, the winner then also scored on y_48h
+    select_by: pr_auc      # same as lgbm_tuning (models.knn.select_by: roc_auc is the M4 script's)
+    k_grid: [1, 50, 100, 200, 300, 400]
+    weights: [uniform, distance]
+    fit_n: 0               # training rows per fit; 0 = every row (as LightGBM), > 0 = patient sample
+    # Training-fold scores need a neighbour search over the training rows themselves (the costliest
+    # step), so they are computed on a random sample of this many training rows; 0 skips them.
+    # With weights=distance every training row is its own nearest neighbour, so they are ~1.0.
+    train_score_n: 20000
   # M5: LightGBM hyperparameter search (src/icu_forecast/models/tune.py), same 5-fold
   # patient-grouped CV as models.lgbm above. Every other models.lgbm setting (n_estimators,
   # subsample, colsample_bytree, early stopping, ...) stays fixed at its M4 value; only the four
