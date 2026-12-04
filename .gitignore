@@ -16,6 +16,7 @@ __pycache__/
 .venv/
 *.egg-info/
 .pytest_cache
+.st_out.log
 
 # notebook checkpoints
 .ipynb_checkpoints/

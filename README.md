@@ -197,7 +197,7 @@ always comes from the LightGBM models, never from Gemini -- the rest of the dash
 1. Get a free API key at [aistudio.google.com/app/apikey](https://aistudio.google.com/app/apikey)
    (sign in with a Google account, click "Create API key").
 2. Copy the template: `cp dashboard/.streamlit/secrets.toml.example dashboard/.streamlit/secrets.toml`
-   (Windows: `copy` instead of `cp`).
+   (Windows: `copy dashboard\.streamlit\secrets.toml.example dashboard\.streamlit\secrets.toml` instead).
 3. Open `dashboard/.streamlit/secrets.toml` and paste the key:
    ```toml
    GEMINI_API_KEY = "your-api-key-here"
