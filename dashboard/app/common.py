@@ -15,13 +15,13 @@ _SRC = str(Path(__file__).resolve().parents[2] / "src")
 if _SRC not in sys.path[:1]:
     sys.path.insert(0, _SRC)
 
-import joblib
 import numpy as np
 import pandas as pd
 import streamlit as st
 
+from icu_forecast import predict
 from icu_forecast.config import load_config
-from icu_forecast.prepare import LABELS, load_features, to_tree_frame
+from icu_forecast.prepare import LABELS, load_features
 
 CFG = load_config()
 ART = CFG["paths"]["artifacts"] / "lgbm"
@@ -98,12 +98,11 @@ def fmt_value(feature: str, value) -> str:
 
 
 def require_artifacts() -> None:
-    needed = [ART / "val_predictions.parquet", ART / "categories.json",
-              *(ART / label / f for label in LABELS for f in ("model.joblib", "threshold.json"))]
+    needed = [ART / "val_predictions.parquet", predict.PIPELINE_PATH]
     missing = [p for p in needed if not p.exists()]
     if missing:
         st.error("Model outputs not found. Run this first, from the repository root:\n\n"
-                 "`python -m icu_forecast.models.score`")
+                 "`python -m icu_forecast.models.final_eval`")
         st.stop()
 
 
@@ -149,27 +148,29 @@ def icd_titles() -> pd.Series:
     return d.drop_duplicates("icd_code").set_index("icd_code").long_title
 
 
-@st.cache_resource
+@st.cache_resource(show_spinner=False)
+def _pipeline() -> dict:
+    """The single frozen pipeline icu_forecast.models.final_eval evaluated on the test set;
+    every page below scores through this, never by loading a model file of its own."""
+    return predict.load_pipeline()
+
+
 def load_models() -> dict:
-    return {label: joblib.load(ART / label / "model.joblib") for label in LABELS}
+    return _pipeline()["models"]
 
 
-@st.cache_data
 def load_thresholds() -> dict:
-    return {label: json.loads((ART / label / "threshold.json").read_text(encoding="utf-8")) for label in LABELS}
+    return _pipeline()["thresholds"]
 
 
-@st.cache_data
 def load_spec() -> dict:
-    return json.loads((ART / "categories.json").read_text(encoding="utf-8"))
+    p = _pipeline()
+    return {"numeric": p["numeric"], "categories": p["categories"]}
 
 
 def contributions(label: str, rows: pd.DataFrame) -> pd.DataFrame:
     """Per-feature contributions (log-odds, LightGBM pred_contrib) for each row; the bias term is dropped."""
-    spec = load_spec()
-    X = to_tree_frame(rows, spec["numeric"], spec["categories"])
-    contrib = load_models()[label].predict(X, pred_contrib=True)
-    return pd.DataFrame(contrib[:, :-1], columns=X.columns, index=rows.index)
+    return predict.contributions(label, rows, pipeline=_pipeline())
 
 
 def drivers_text(contrib: pd.Series, values: pd.Series, n: int = 3) -> str:

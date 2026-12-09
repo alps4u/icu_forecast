@@ -17,7 +17,7 @@ from icu_forecast.models.train import patient_fold_assignment, train_only_fold_a
 
 SRC = ROOT / "src" / "icu_forecast"
 # split.py is where the "test" label is assigned; it does not train on it.
-FILES_ALLOWED_TO_MENTION_TEST_SPLIT = {"split.py", "config.py"}
+FILES_ALLOWED_TO_MENTION_TEST_SPLIT = {"split.py", "config.py", "final_eval.py"}
 
 
 @pytest.fixture(scope="module")

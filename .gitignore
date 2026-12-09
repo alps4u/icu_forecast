@@ -8,7 +8,10 @@ data/raw/*
 
 # generated model artifacts (reproducible from src/ + data/)
 artifacts/
-results/
+results/*
+# M6: small final-evaluation result tables, committed per the M6 spec (Section 5.2)
+!results/m6_test_results.csv
+!results/m6_test_predictions.csv
 
 # Python
 __pycache__/

@@ -1,6 +1,7 @@
 """Recommendation chatbot helpers: score a hand-entered patient with the LightGBM models, then ask Gemini.
 
-The risk numbers and drivers come from the same models as the Watchlist page (artifacts/lgbm/);
+The risk numbers and drivers come from icu_forecast.predict, the same frozen pipeline
+(artifacts/final_pipeline.joblib) the Watchlist page and tests/test_app.py use;
 Gemini only explains them and suggests next steps -- it never produces the risk score itself.
 
 Gemini settings are read from `.streamlit/secrets.toml` (see `.streamlit/secrets.toml.example`) or
@@ -20,9 +21,8 @@ import streamlit as st
 from google import genai
 from google.genai import types
 
-from common import (COMORBIDITIES, DRUG_CLASSES, LABELS, contributions, fmt_value, load_models, load_spec,
-                    load_thresholds, pretty)
-from icu_forecast.prepare import to_tree_frame
+from common import COMORBIDITIES, DRUG_CLASSES, LABELS, contributions, fmt_value, load_spec, load_thresholds, pretty
+from icu_forecast import predict
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"  # gemini-2.5-flash is retired for new API keys (Gemini API 404)
 # labs offered in the form: the common ward panel plus the ones the model leans on most
@@ -162,21 +162,24 @@ def entry_from_row(row: pd.Series) -> dict:
 
 
 def score_patient(entry: dict) -> dict:
-    """Predicted risk, watchlist flag and top drivers for both horizons."""
-    spec = load_spec()
+    """Predicted risk, watchlist flag and top drivers for both horizons.
+
+    Scores through icu_forecast.predict, the same module the Watchlist page and
+    tests/test_app.py use, so a hand-entered patient is scored by exactly the pipeline
+    icu_forecast.models.final_eval evaluated -- not a second copy of the inference logic.
+    """
     rows = build_patient_row(entry)
-    X = to_tree_frame(rows, spec["numeric"], spec["categories"])
-    models, thresholds = load_models(), load_thresholds()
+    preds = predict.predict(rows)
+    thresholds = load_thresholds()
     out = {}
     for label in LABELS:
-        p = float(models[label].predict_proba(X)[0, 1])
-        thr = thresholds[label]
+        p = float(preds[label].risk.iloc[0])
         contrib = contributions(label, rows).iloc[0]
         out[label] = {
             "risk": p,
-            "threshold": thr["threshold"],
-            "flagged": p >= thr["threshold"],
-            "prevalence": thr["prevalence"],
+            "threshold": float(preds[label].threshold.iloc[0]),
+            "flagged": bool(preds[label].flagged.iloc[0]),
+            "prevalence": thresholds[label]["prevalence"],
             "raises": [(f, float(contrib[f])) for f in contrib[contrib > 0].nlargest(5).index],
             "lowers": [(f, float(contrib[f])) for f in contrib[contrib < 0].nsmallest(3).index],
         }

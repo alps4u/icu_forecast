@@ -154,41 +154,65 @@ By default the confusion matrices use the operating point with the highest preci
 ### Step 6: Leakage Tests
 
 ```bash
-pytest tests/test_no_leakage.py
+pytest tests/test_no_leakage.py tests/test_app.py
 ```
 
-The tests check, among other things, that the train/val/test splits share no patient and that
-the M5 tuning folds contain only training-split patients. They need `data/processed/split.csv`
-and the cohort parquet from Step 2. If pytest stops with an `INTERNALERROR` caused by
-the root `code/` folder shadowing Python's standard `code` module, run
-`pytest -p no:debugging tests/test_no_leakage.py`.
+`test_no_leakage.py` checks, among other things, that the train/val/test splits share no
+patient and that the M5 tuning folds contain only training-split patients. `test_app.py`
+(M6 Section 5.2) checks that `artifacts/final_pipeline.joblib` loads, that
+`icu_forecast.predict`'s predictions for fixed test-split records match what Step 7's
+`final_eval.py` recorded, and that an invalid input errors clearly instead of crashing; it is
+skipped until Step 7 has been run at least once. Both need `data/processed/split.csv` and the
+cohort parquet from Step 2. If pytest stops with an `INTERNALERROR` caused by the root `code/`
+folder shadowing Python's standard `code` module, run
+`pytest -p no:debugging tests/test_no_leakage.py tests/test_app.py`.
 
-### Step 7: Dashboard (watchlist, patient detail, recommendation chatbot)
+### Step 7: Final evaluation (M6) -- the one run that reads the test set
 
-A Streamlit dashboard (`dashboard/app/`) over the fitted LightGBM models: a morning watchlist,
-a per-patient risk trajectory and driver view, and a chatbot (Gemini) that explains a
-hand-entered patient's score. It only reads model outputs -- it never trains.
+```bash
+python -m icu_forecast.models.final_eval
+```
 
-**Prerequisite: processed data.** The dashboard reads `data/processed/*.parquet`, not the raw
-MIMIC-IV files directly. **If that directory is empty** (`ls data/processed`), **run Step 2**
-above first (`clean` -> `split` -> `features` -> `prepare`), which **needs the raw files from Step 1** under `data/raw/`.
+`models/final_eval.py` refits the M5-frozen LightGBM, logistic regression (strongest
+alternative) and reference, on train+val, and evaluates all three **once** on the locked test
+split -- M6's final evaluation protocol. Nothing is tuned here; the hyperparameters are
+whatever is already fixed in `config.yaml` (`models.lgbm`, `models.logistic`), and the
+watchlist thresholds are carried forward unchanged from the original M5 validation-based run
+(`artifacts/lgbm/<label>/threshold.json`). It writes:
+- `results/m6_test_results.csv` -- the comparison table (reference / logistic / LightGBM,
+  validation and test metrics, both horizons)
+- `results/m6_test_predictions.csv` -- every test-split snapshot's predicted risk from all
+  three models, for the report's confusion matrix / error-analysis figures
+- `artifacts/final_pipeline.joblib` -- **the single file the dashboard and `icu_forecast.predict`
+  load** (git-ignored; rebuild it with this command, or download it from a GitHub release --
+  see the repository link in Section 8)
+- `artifacts/lgbm/val_predictions.parquet` -- validation-split snapshots scored by that same
+  final pipeline, for the Watchlist page (in-sample for val, since the pipeline was refit on
+  train+val; noted as a limitation in the report, not used in the comparison table above)
+
+Git tags: `m6-freeze` marks the commit where the model, its settings and every comparison were
+frozen, **before** this command was run against the test set; `m6` marks the submitted version.
+
+### Step 8: Dashboard (watchlist, patient detail, recommendation chatbot)
+
+A Streamlit dashboard (`dashboard/app/`) over `artifacts/final_pipeline.joblib`: a morning
+watchlist, a per-patient risk trajectory and driver view, and a chatbot (Gemini) that explains
+a hand-entered patient's score. It only reads that one saved pipeline, through
+`src/icu_forecast/predict.py` -- it never trains, and never rebuilds its own copy of the
+feature-prep/inference logic.
+
+**Prerequisite: processed data and the final pipeline.** The dashboard reads
+`data/processed/*.parquet` and `artifacts/final_pipeline.joblib`, not the raw MIMIC-IV files
+directly. **If `data/processed` is empty**, run Step 2 first; **if `artifacts/final_pipeline.joblib`
+is missing**, run Step 7 above.
 
 ```bash
 pip install -r requirements.txt
 pip install -r dashboard/requirements.txt   # streamlit, plotly, google-genai
 
-python -m icu_forecast.models.score         # fits both horizons once, writes artifacts/lgbm/
-
 cd dashboard
 streamlit run app/dashboard.py
 ```
-
-`models/score.py` fits one LightGBM model per horizon on the full training split (M4-baseline
-hyperparameters, `config.yaml`'s `models.lgbm`) and scores it once on the validation split --
-the same fit-once/score-once pattern as `models/tune.py`'s stage 2. It writes, under
-`artifacts/lgbm/` (git-ignored, reproducible from `src/` + `data/`): `categories.json`
-(feature spec), `val_predictions.parquet`, and `<label>/model.joblib` + `<label>/threshold.json`
-per horizon.
 
 **Gemini API key (optional, only for the Recommendation page's chat).** The risk score itself
 always comes from the LightGBM models, never from Gemini -- the rest of the dashboard
@@ -244,6 +268,8 @@ public host.
 │   ├── features.py           # 08:00 snapshots, 24 h / 48 h labels, 96 features
 │   ├── prepare.py            # imputation, scaling, encoding fitted on train only
 │   ├── export_csv.py         # exports processed parquet files to CSV
+│   ├── predict.py            # M6: the only module that scores through the saved pipeline;
+│   │                         # the dashboard and tests/test_app.py both call this, not a model file directly
 │   └── models/
 │       ├── train.py          # M4: 5-fold patient-grouped CV for LightGBM / logistic regression
 │       ├── knn.py            # M4: k-NN classifier (knn.ipynb steps on the pipeline) and its CV
@@ -253,7 +279,8 @@ public host.
 │       ├── tune.py           # M5: training-only CV tuning + one validation check (lgbm/logistic/knn)
 │       ├── confusion.py      # M5: confusion matrices on the validation split
 │       ├── curves.py         # M5: PR and ROC curves on the validation split
-│       └── score.py          # fits the final LightGBM models, writes artifacts/lgbm/ for the dashboard
+│       └── final_eval.py     # M6: refits the frozen model on train+val, evaluates ONCE on the
+│                             # test split, writes artifacts/final_pipeline.joblib for the dashboard
 │
 ├── dashboard/                 # Streamlit app: watchlist, patient detail, recommendation chatbot
 │   ├── requirements.txt      # streamlit, plotly, google-genai (on top of requirements.txt)
@@ -262,15 +289,17 @@ public host.
 │   ├── assets/                # logo images
 │   └── app/
 │       ├── dashboard.py      # entry point: streamlit run app/dashboard.py (from dashboard/)
-│       ├── common.py         # shared loaders, labels, model helpers (reads artifacts/lgbm/)
-│       ├── recommend.py      # scores a hand-entered patient, calls the Gemini API
+│       ├── common.py         # shared loaders, labels; scores through icu_forecast.predict
+│       ├── recommend.py      # scores a hand-entered patient (icu_forecast.predict), calls the Gemini API
 │       └── pages/
 │           ├── watchlist.py        # ranked morning census, flagged by watchlist threshold
 │           ├── patient_detail.py   # risk trajectory, drivers, lab trends for one admission
 │           └── recommendation.py   # patient form + Gemini chat
 │
 ├── tests/
-│   └── test_no_leakage.py    # patient-overlap checks for the splits and the CV / tuning folds
+│   ├── test_no_leakage.py    # patient-overlap checks for the splits and the CV / tuning folds
+│   └── test_app.py           # M6: saved pipeline loads; dashboard predictions match final_eval.py's;
+│                             # invalid input errors clearly
 │
 ├── code/                     # earlier copy of the pipeline scripts (superseded by src/)
 │
@@ -293,8 +322,11 @@ public host.
 │   │   └── knn_fold_metrics_<label>.csv   # per-fold k-NN CV metrics from models/knn.py --cv
 │   └── figures/              # figures used in the reports
 │
-├── results/                  # not tracked by Git; M5 tuning logs, comparisons, val predictions
+├── results/                  # M5 tuning logs/comparisons not tracked by Git; M6's two small
+│   ├── m6_test_results.csv       # committed: the test-set comparison table (Step 7)
+│   └── m6_test_predictions.csv   # committed: every test snapshot's predicted risk (Step 7)
 ├── artifacts/                # not tracked by Git; trained models and preprocessors (.joblib, .json)
+│   ├── final_pipeline.joblib # M6: the single file icu_forecast.predict / the dashboard load
 │   └── knn/<label>/          # knn.py results for y_24h / y_48h
 │
 └── data/                     # not tracked by Git; created locally
