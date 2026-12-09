@@ -180,9 +180,10 @@ whatever is already fixed in `config.yaml` (`models.lgbm`, `models.logistic`), a
 watchlist thresholds are carried forward unchanged from the original M5 validation-based run
 (`artifacts/lgbm/<label>/threshold.json`). It writes:
 - `results/m6_test_results.csv` -- the comparison table (reference / logistic / LightGBM,
-  validation and test metrics, both horizons)
+  validation and test metrics, both horizons); **committed**, aggregate metrics only
 - `results/m6_test_predictions.csv` -- every test-split snapshot's predicted risk from all
-  three models, for the report's confusion matrix / error-analysis figures
+  three models, for the report's confusion matrix / error-analysis figures; git-ignored, since
+  it is per-patient data -- this repository commits no patient-level data (Section 6)
 - `artifacts/final_pipeline.joblib` -- **the single file the dashboard and `icu_forecast.predict`
   load** (git-ignored; rebuild it with this command, or download it from a GitHub release --
   see the repository link in Section 8)
@@ -322,9 +323,11 @@ public host.
 │   │   └── knn_fold_metrics_<label>.csv   # per-fold k-NN CV metrics from models/knn.py --cv
 │   └── figures/              # figures used in the reports
 │
-├── results/                  # M5 tuning logs/comparisons not tracked by Git; M6's two small
-│   ├── m6_test_results.csv       # committed: the test-set comparison table (Step 7)
-│   └── m6_test_predictions.csv   # committed: every test snapshot's predicted risk (Step 7)
+├── results/                  # not tracked by Git (except one small file below); M5 tuning
+│   │                         # logs/comparisons and M6's per-patient predictions regenerate
+│   │                         # from a single command -- never commit patient-level data
+│   └── m6_test_results.csv       # committed: the test-set comparison table, aggregate metrics
+│                                 # only (no patient-level data) -- see Step 7
 ├── artifacts/                # not tracked by Git; trained models and preprocessors (.joblib, .json)
 │   ├── final_pipeline.joblib # M6: the single file icu_forecast.predict / the dashboard load
 │   └── knn/<label>/          # knn.py results for y_24h / y_48h

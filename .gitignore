@@ -9,9 +9,11 @@ data/raw/*
 # generated model artifacts (reproducible from src/ + data/)
 artifacts/
 results/*
-# M6: small final-evaluation result tables, committed per the M6 spec (Section 5.2)
+# M6: the small final-evaluation comparison table (aggregate metrics only, no patient-level
+# data) is committed per the M6 spec (Section 5.2). m6_test_predictions.csv stays git-ignored
+# like every other results/ file: it is per-patient-snapshot data, and this repository commits
+# no patient-level data (see README Section 6); reproduce it locally with final_eval.py.
 !results/m6_test_results.csv
-!results/m6_test_predictions.csv
 
 # Python
 __pycache__/
