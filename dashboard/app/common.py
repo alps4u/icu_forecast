@@ -10,18 +10,17 @@ from pathlib import Path
 
 # Import icu_forecast from this repository's src/, not from whichever copy is pip-installed
 # (an editable install pointing at another folder would resolve artifacts/ and data/ there).
-# parents[2]: dashboard/app/common.py -> dashboard/app -> dashboard -> repository root.
-_SRC = str(Path(__file__).resolve().parents[2] / "src")
+_SRC = str(Path(__file__).resolve().parents[1] / "src")
 if _SRC not in sys.path[:1]:
     sys.path.insert(0, _SRC)
 
+import joblib
 import numpy as np
 import pandas as pd
 import streamlit as st
 
-from icu_forecast import predict
 from icu_forecast.config import load_config
-from icu_forecast.prepare import LABELS, load_features
+from icu_forecast.prepare import LABELS, load_features, to_tree_frame
 
 CFG = load_config()
 ART = CFG["paths"]["artifacts"] / "lgbm"
@@ -54,6 +53,41 @@ LABS = {  # name: (display, unit, typical adult reference range)
     "ph": ("pH", "", (7.35, 7.45)),
     "po2": ("pO₂", "mmHg", (80, 105)),
     "pco2": ("pCO₂", "mmHg", (35, 45)),
+}
+SERVICE_NAMES = {  # MIMIC-IV hosp/services.curr_service codes
+    "CMED": "Cardiac medical (CCU, heart failure, cardiology)", "CSURG": "Cardiac surgery",
+    "DENT": "Dental", "ENT": "Ear, nose and throat", "EYE": "Eye (ophthalmology)",
+    "GU": "Genitourinary (urology)", "GYN": "Gynecological", "MED": "General medical",
+    "NMED": "Neurologic medical", "NSURG": "Neurologic surgical", "OBS": "Obstetrics",
+    "OMED": "Oncologic medical", "ORTHO": "Orthopaedic", "PSURG": "Plastic surgery",
+    "PSYCH": "Psychiatric", "SURG": "General surgical", "TRAUM": "Trauma",
+    "TSURG": "Thoracic surgical", "VSURG": "Vascular surgical",
+}
+CAREUNIT_NAMES = {  # MIMIC-IV hosp/transfers.careunit ward names (non-ICU units)
+    "Medicine": "General medicine ward",
+    "Hematology/Oncology": "Blood disorders and cancer ward",
+    "Hematology/Oncology Intermediate": "Blood disorders and cancer, intermediate (step-down) care",
+    "Oncology": "Cancer ward",
+    "Transplant": "Organ transplant ward",
+    "Med/Surg": "Mixed medical and surgical ward",
+    "Med/Surg/GYN": "Medical, surgical and gynecology ward",
+    "Med/Surg/Trauma": "Medical, surgical and trauma ward",
+    "Medical/Surgical (Gynecology)": "Medical and surgical ward for gynecology patients",
+    "Medicine/Cardiology": "Medicine and cardiology ward",
+    "Medicine/Cardiology Intermediate": "Medicine and cardiology, intermediate (step-down) care",
+    "Cardiology": "Cardiology ward",
+    "Cardiology Surgery Intermediate": "Cardiac surgery recovery, intermediate (step-down) care",
+    "Cardiac Surgery": "Cardiac surgery ward",
+    "Vascular": "Vascular (blood vessel) ward",
+    "Surgery": "General surgery ward",
+    "Surgery/Trauma": "Surgery and trauma ward",
+    "Surgery/Vascular/Intermediate": "Surgery and vascular, intermediate (step-down) care",
+    "Surgery/Pancreatic/Biliary/Bariatric": "Pancreatic, biliary and bariatric surgery ward",
+    "Surgical Intermediate": "Surgical intermediate (step-down) care",
+    "Thoracic Surgery": "Chest (thoracic) surgery ward",
+    "Neurology": "Neurology ward",
+    "Neuro Intermediate": "Neurology, intermediate (step-down) care",
+    "Neuro Stepdown": "Neurology step-down unit",
 }
 COMORBIDITIES = {"chf": "CHF", "copd": "COPD", "ckd": "CKD", "diabetes": "Diabetes",
                  "cancer": "Cancer", "liver": "Liver disease", "sepsis": "Sepsis"}
@@ -98,11 +132,12 @@ def fmt_value(feature: str, value) -> str:
 
 
 def require_artifacts() -> None:
-    needed = [ART / "val_predictions.parquet", predict.PIPELINE_PATH]
+    needed = [ART / "val_predictions.parquet", ART / "categories.json",
+              *(ART / label / f for label in LABELS for f in ("model.joblib", "threshold.json"))]
     missing = [p for p in needed if not p.exists()]
     if missing:
         st.error("Model outputs not found. Run this first, from the repository root:\n\n"
-                 "`python -m icu_forecast.models.final_eval`")
+                 "`python -m icu_forecast.models.score`")
         st.stop()
 
 
@@ -116,6 +151,8 @@ def load_val() -> pd.DataFrame:
                              columns=["hadm_id", "admittime", "dischtime", "deathtime", "first_icu_time"])
     df = df.merge(cohort, on="hadm_id", how="left", validate="many_to_one")
     df["day_of_stay"] = df.hours_since_admit / 24
+    df["age_band"] = pd.cut(df.age, AGE_BINS, labels=AGE_LABELS, right=False)
+    df["hours_to_icu"] = (df.first_icu_time - df.snapshot_time).dt.total_seconds() / 3600
     return df.reset_index(drop=True)
 
 
@@ -148,29 +185,52 @@ def icd_titles() -> pd.Series:
     return d.drop_duplicates("icd_code").set_index("icd_code").long_title
 
 
-@st.cache_resource(show_spinner=False)
-def _pipeline() -> dict:
-    """The single frozen pipeline icu_forecast.models.final_eval evaluated on the test set;
-    every page below scores through this, never by loading a model file of its own."""
-    return predict.load_pipeline()
-
-
+@st.cache_resource
 def load_models() -> dict:
-    return _pipeline()["models"]
+    return {label: joblib.load(ART / label / "model.joblib") for label in LABELS}
 
 
+@st.cache_data
 def load_thresholds() -> dict:
-    return _pipeline()["thresholds"]
+    return {label: json.loads((ART / label / "threshold.json").read_text(encoding="utf-8")) for label in LABELS}
 
 
+OPERATING_FRACS = [0.01, 0.02, 0.04, 0.10]
+
+# same groupings and small-group rule as icu_forecast/models/error_analysis.py
+AGE_BINS = [0, 40, 55, 65, 75, 200]
+AGE_LABELS = ["<40", "40-54", "55-64", "65-74", "75+"]
+TIME_BINS = [0, 6, 12, 24, 48]  # hours from the snapshot to the ICU transfer
+MIN_GROUP_N, MIN_POSITIVES = 200, 20
+
+
+@st.cache_data
+def operating_points(label: str) -> pd.DataFrame:
+    """Alert-volume vs. missed-transfer trade-off on the validation split: watchlist = top X% of risk scores."""
+    df = load_val()
+    p, y = df[f"p_{label}"].to_numpy(), df[label].to_numpy().astype(bool)
+    rows = []
+    for frac in OPERATING_FRACS:
+        k = int(np.ceil(frac * len(p)))
+        thr = float(np.sort(p)[::-1][k - 1])  # same cutoff rule as models/score.py
+        flag = p >= thr
+        tp = int((y & flag).sum())
+        rows.append({"top_frac": frac, "threshold": thr, "recall": tp / y.sum(), "precision": tp / flag.sum(),
+                     "missed_share": 1 - tp / y.sum(), "alerts_per_100": 100 * flag.mean()})
+    return pd.DataFrame(rows)
+
+
+@st.cache_data
 def load_spec() -> dict:
-    p = _pipeline()
-    return {"numeric": p["numeric"], "categories": p["categories"]}
+    return json.loads((ART / "categories.json").read_text(encoding="utf-8"))
 
 
 def contributions(label: str, rows: pd.DataFrame) -> pd.DataFrame:
     """Per-feature contributions (log-odds, LightGBM pred_contrib) for each row; the bias term is dropped."""
-    return predict.contributions(label, rows, pipeline=_pipeline())
+    spec = load_spec()
+    X = to_tree_frame(rows, spec["numeric"], spec["categories"])
+    contrib = load_models()[label].predict(X, pred_contrib=True)
+    return pd.DataFrame(contrib[:, :-1], columns=X.columns, index=rows.index)
 
 
 def drivers_text(contrib: pd.Series, values: pd.Series, n: int = 3) -> str:
@@ -178,3 +238,37 @@ def drivers_text(contrib: pd.Series, values: pd.Series, n: int = 3) -> str:
     if top.empty:
         return "—"
     return " · ".join(f"{pretty(f)} {fmt_value(f, values[f])}" for f in top.index)
+
+
+@st.cache_data
+def group_stats(label: str, threshold: float, by: tuple[str, ...]) -> pd.DataFrame:
+    """Validation-split flag rate, recall and precision per group (one or two grouping columns).
+
+    A snapshot is flagged when its risk is at or above `threshold`. `small` marks groups with
+    fewer than MIN_GROUP_N snapshots or MIN_POSITIVES transfers, whose rates are noisy.
+    """
+    df = load_val()
+    keys = [df[c] if isinstance(df[c].dtype, pd.CategoricalDtype) else df[c].fillna("missing") for c in by]
+    d = pd.DataFrame({"y": df[label].astype(bool), "f": df[f"p_{label}"] >= threshold})
+    d["tp"] = d.y & d.f
+    out = d.groupby(keys, observed=True).agg(n=("y", "size"), positives=("y", "sum"),
+                                              flagged=("f", "sum"), caught=("tp", "sum")).reset_index()
+    out.columns = [*by, *out.columns[len(by):]]
+    out["flag_rate"] = out.flagged / out.n
+    out["recall"] = out.caught / out.positives.where(out.positives > 0)
+    out["precision"] = out.caught / out.flagged.where(out.flagged > 0)
+    out["small"] = (out.n < MIN_GROUP_N) | (out.positives < MIN_POSITIVES)
+    return out
+
+
+@st.cache_data
+def time_recall(label: str, threshold: float) -> pd.DataFrame:
+    """Recall among transferred patients by how soon the transfer happens after the snapshot."""
+    df = load_val()
+    horizon = int(label[2:-1])
+    pos = df[df[label].astype(bool)]
+    band = pd.cut(pos.hours_to_icu, [b for b in TIME_BINS if b <= horizon] or [0, horizon], include_lowest=True)
+    t = (pos[f"p_{label}"] >= threshold).groupby(band, observed=True).agg(["size", "sum"])
+    return pd.DataFrame({"band": [f"{int(i.left)}-{int(i.right)} h" if i.left > 0 else f"0-{int(i.right)} h"
+                                  for i in t.index], "positives": t["size"].values, "caught": t["sum"].values,
+                         "recall": (t["sum"] / t["size"]).values, "small": t["size"].values < MIN_POSITIVES})

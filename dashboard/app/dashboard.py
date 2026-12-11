@@ -33,6 +33,7 @@ st.html("""<style>
 
 pages = st.navigation([
     st.Page("pages/watchlist.py", title="Watchlist", icon=":material/format_list_numbered:", default=True),
+    st.Page("pages/group_analysis.py", title="Group analysis", icon=":material/analytics:"),
     st.Page("pages/patient_detail.py", title="Patient detail", icon=":material/person:"),
     st.Page("pages/recommendation.py", title="Recommendation", icon=":material/smart_toy:"),
 ])
