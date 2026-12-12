@@ -1,15 +1,17 @@
 """Group analysis: where does the watchlist work well, and where does it miss transfers?
 
-Everything here is computed on the whole validation split (not on the Watchlist's sampled census),
+Everything here is computed on the whole selected split (validation or test; not on the Watchlist's sampled census),
 so it does not change when a new census is drawn. Cutoffs follow the chosen alert level.
 """
 
 import numpy as np
+import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from common import (AGE_LABELS, CAREUNIT_NAMES, HORIZONS, MIN_GROUP_N, MIN_POSITIVES, MUTED, SERIES, group_stats, load_val,
-                    operating_points, require_artifacts, time_recall)
+from common import (AGE_LABELS, CAREUNIT_NAMES, HORIZONS, MIN_GROUP_N, MIN_POSITIVES, MUTED, SERIES, active_split,
+                    group_stats, load_val, operating_points, require_artifacts, split_name, test_results,
+                    time_recall)
 
 require_artifacts()
 df = load_val()
@@ -23,7 +25,8 @@ with st.sidebar:
                                  format_func=lambda v: f"Top {v}%", key="ga_alert",
                                  help="How many patients are flagged: the highest-risk 1, 2, 4 or 10% of all "
                                       "validation snapshots. A tighter level means fewer alerts but more missed "
-                                      "transfers. It sets the cutoff behind recall, precision and flagged share.")
+                                      "transfers. It sets the cutoff behind recall, precision and flagged share. "
+                                      "On the test split the validation cutoff is applied unchanged.")  # Cho
 
 label = HORIZONS[horizon]
 ops = operating_points(label)
@@ -32,11 +35,21 @@ threshold = float(op.threshold)
 color = SERIES[label]
 
 st.title("Group analysis")
-st.caption(f"Validation split, {len(df):,} ward-day snapshots from {df.subject_id.nunique():,} patients. "
+st.caption(f"{split_name().capitalize()} split, {len(df):,} ward-day snapshots from {df.subject_id.nunique():,} patients. "  # Cho
            f"A snapshot is flagged at a risk of **{threshold:.1%}** or higher (top {alert_pct}%), "
            f"and the outcome is an ICU transfer within **{horizon}**. "
            f"Groups with fewer than {MIN_GROUP_N} snapshots or {MIN_POSITIVES} transfers are shown in grey: "
            "their rates are noisy.")
+
+if active_split() == "test":  # Cho: aggregate results of the single final test run (results/m6_test_results.csv)
+    res = test_results(label)
+    met = res["meets_success_criterion"]
+    st.info(f"**Final test evaluation, {horizon}** (m6_test_results.csv): ROC-AUC {res['roc_auc_test']:.3f}, "
+            f"PR-AUC {res['pr_auc_test']:.3f} (95% CI {res['pr_auc_test_ci_lo']:.3f}-{res['pr_auc_test_ci_hi']:.3f}), "
+            f"precision at recall 0.30: {res['precision_at_recall30_test']:.3f}. "
+            + ("" if pd.isna(met) else
+               f"M4 success criterion (precision >= 10% at recall >= 30%): **{'met' if bool(met) else 'not met'}**. ")
+            + "The cutoffs below are the ones fixed on the validation split.", icon=":material/fact_check:")
 
 cols = st.columns(3)
 cols[0].metric("Transfers caught (recall)", f"{op.recall:.1%}")

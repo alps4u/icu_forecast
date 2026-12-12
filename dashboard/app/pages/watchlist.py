@@ -5,24 +5,23 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from common import (CAREUNIT_NAMES, HORIZONS, SERIES, SERVICE_NAMES, contributions, drivers_text, load_thresholds, load_val, operating_points,
-                    require_artifacts)
+from common import (CAREUNIT_NAMES, HORIZONS, SERIES, SERVICE_NAMES, active_split, contributions, drivers_available,
+                    drivers_text, load_data, load_val, operating_points, require_artifacts, split_info, split_name)
 
 ACTUAL = "#2f9e63"  # actual ICU transfers (green), next to the model colour for flagged
 
 require_artifacts()
-df = load_val()
-thresholds = load_thresholds()
+df = load_val()  # Cho: follows the sidebar Data split (Validation / Test)
 
 
 @st.cache_data(show_spinner=False)
-def draw_census(n: int, seed: int) -> pd.Index:
+def draw_census(n: int, seed: int, split: str) -> pd.Index:  # Cho: split is part of the cache key
     """A simulated 08:00 ward census: n distinct patients, one ward-day snapshot each.
 
     MIMIC-IV shifts every patient's dates independently, so real calendar days cannot be
     reconstructed across patients; sampling snapshots stands in for 'who is on the ward today'.
     """
-    data = load_val()
+    data = load_data(split)
     rng = np.random.default_rng(seed)
     subjects = rng.choice(data.subject_id.unique(), size=n, replace=False)
     rows = data[data.subject_id.isin(subjects)]
@@ -36,7 +35,7 @@ with st.sidebar:
                             "24 or 48 hours. The ranking, the flags and the charts all follow this choice.")
     n_census = st.slider("Patients on the wards", 50, 1000, 300, step=50,
                          help="Size of the simulated morning census: how many different patients are on the wards "
-                              "today, one snapshot each, sampled from the validation split.")
+                              "today, one snapshot each, sampled from the " + split_name() + " split.")  # Cho
     if "census_seed" not in st.session_state:
         st.session_state.census_seed = 7275
     if st.button("Draw a new morning census", icon=":material/refresh:", width="stretch",
@@ -54,17 +53,17 @@ with st.sidebar:
                              help="On: the table lists only patients at or above the alert cutoff. "
                                   "Off: every patient on the census is listed, ranked by risk.")
     retro = st.toggle("Show actual outcome (retrospective)", value=True,
-                      help="The validation split is historical, so the real outcome is known. "
+                      help=f"The {split_name()} split is historical, so the real outcome is known. "  # Cho
                            "Turn this off to see the list as it would look at 08:00.")
 
 label = HORIZONS[horizon]
 p_col, flag_col = f"p_{label}", f"flag_{label}"
-info = thresholds[label]
+info = split_info(label)  # Cho: n, prevalence and AUCs of the active split
 ops = operating_points(label)
 op = ops[np.isclose(ops.top_frac, alert_pct / 100)].iloc[0]
 threshold = float(op.threshold)
 
-census = df.loc[draw_census(n_census, st.session_state.census_seed)]
+census = df.loc[draw_census(n_census, st.session_state.census_seed, active_split())]
 if wards:
     census = census[census.careunit.isin(wards)]
 census = census.sort_values(p_col, ascending=False)
@@ -94,7 +93,7 @@ def reliability_note() -> None:
     with st.expander("How reliable is this watchlist?", icon=":material/info:"):
         lift = op.precision / info["prevalence"]
         st.markdown(
-            f"On all {info['n']:,} validation-split snapshots, flagging the top {alert_pct}% catches "
+            f"On all {info['n']:,} {split_name()}-split snapshots, flagging the top {alert_pct}% catches "  # Cho
             f"**{op.recall:.0%}** of the patients who were transferred to the ICU within {horizon}. "
             f"About **1 in {1 / op.precision:.0f}** flagged patients is transferred: "
             f"**{lift:.1f}×** the base rate of {info['prevalence']:.2%}. "
@@ -102,7 +101,11 @@ def reliability_note() -> None:
             "Most flagged patients will **not** be transferred. Use the list to prioritize bedside "
             "review, not as a diagnosis."
         )
-        st.markdown("**Choosing an alert level** (validation split, same model)")
+        if active_split() == "test":  # Cho: say where the cutoffs come from
+            st.markdown("**Choosing an alert level** (test split; cutoffs fixed on the validation split, "
+                        "not recomputed on test)")
+        else:
+            st.markdown("**Choosing an alert level** (validation split, same model)")
         st.dataframe(pd.DataFrame({
             "Alert level": [f"Top {f:.0%}" for f in ops.top_frac],
             "Alerts per 100 patients": ops.alerts_per_100.round(0).astype(int),
@@ -120,7 +123,7 @@ if shown.empty:
     reliability_note()
     st.stop()
 
-contrib = contributions(label, shown)
+contrib = contributions(label, shown) if drivers_available() else None  # Cho: no drivers on the test split
 table = pd.DataFrame({
     "Rank": np.arange(1, len(shown) + 1),
     "Patient": shown.subject_id.astype(str),
@@ -133,8 +136,9 @@ table = pd.DataFrame({
     "Day of stay": np.floor(shown.day_of_stay).astype(int) + 1,
     "Age": shown.age,
     "Sex": np.where(shown.gender_male == 1, "M", "F"),
-    "Top risk drivers": [drivers_text(contrib.loc[i], shown.loc[i]) for i in shown.index],
 })
+if drivers_available():  # Cho: added after the dict so the column order is unchanged
+    table["Top risk drivers"] = [drivers_text(contrib.loc[i], shown.loc[i]) for i in shown.index]
 if flagged_only:  # every row would read "Watch"
     table = table.drop(columns="Status")
 if retro:
@@ -178,7 +182,7 @@ st.caption("Click a **Patient** or **Admission** ID to open the risk trajectory 
 st.subheader("Who is flagged")
 st.caption("Breakdown of the current census. It changes when you draw a new census or change the filters. "
            "With a few hundred patients, small groups are noisy: read the counts next to the percentages. "
-           "Model accuracy by group, on the whole validation split, is on the **Group analysis** page.")
+           f"Model accuracy by group, on the whole {split_name()} split, is on the **Group analysis** page.")  # Cho
 if flagged.empty:
     st.caption("No flagged patients in this census.")
 else:

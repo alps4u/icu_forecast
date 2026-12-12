@@ -12,7 +12,7 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 from common import (COMORBIDITIES, DRUG_CLASSES, HORIZONS, LABS, LOWERS, MUTED, RAISES, SERIES, admission_rows,
-                    contributions, fmt_value, icd_titles, load_admissions, load_thresholds, load_val, pretty,
+                    active_split, contributions, drivers_available, fmt_value, icd_titles, load_admissions, load_data, load_thresholds, load_val, pretty,
                     require_artifacts)
 
 require_artifacts()
@@ -23,9 +23,9 @@ DAY = pd.Timedelta(days=1)
 
 
 @st.cache_data(show_spinner=False)
-def patient_index() -> pd.DataFrame:
+def patient_index(split: str) -> pd.DataFrame:  # Cho: split is part of the cache key
     """One row per patient, highest peak 24 h risk first, for the patient picker."""
-    g = load_val().groupby("subject_id").agg(
+    g = load_data(split).groupby("subject_id").agg(
         peak24=("p_y_24h", "max"), flag24=("flag_y_24h", "max"), flag48=("flag_y_48h", "max"))
     g["ever_flagged"] = (g.flag24 == 1) | (g.flag48 == 1)
     return g.sort_values("peak24", ascending=False)
@@ -81,7 +81,7 @@ for k in ("subject", "hadm"):
 with st.sidebar:
     st.header("Patient")
     ever_flagged = st.toggle("Only patients ever flagged", value=True)
-    idx = patient_index()
+    idx = patient_index(active_split())
     if st.session_state.get("pd_subject") not in idx.index:
         remembered = st.session_state.get("selected_subject")
         st.session_state.pd_subject = remembered if remembered in idx.index else int(idx.index[0])
@@ -268,14 +268,22 @@ def render_scored() -> None:
                    delta_color="inverse")
 
     fig = go.Figure()
+    # Cho: the two horizons have nearby risks and thresholds, so separate them: the 24 h threshold label goes
+    # below its line and the 48 h label above its own, and the markers use different shapes and sizes
+    # (a hollow diamond for 48 h) so that points at the same x do not hide each other.
+    style = {"y_24h": dict(pos="bottom left", symbol="circle", size=9, fill=SERIES["y_24h"]),
+             "y_48h": dict(pos="top left", symbol="diamond-open", size=11, fill=SERIES["y_48h"])}
     for name, label in HORIZONS.items():
         thr = thresholds[label]["threshold"]
         fig.add_hline(y=thr * 100, line=dict(color=SERIES[label], width=1, dash="dash"), opacity=0.7,
-                      annotation_text=f"{name} watch threshold {thr:.1%}", annotation_position="top left",
-                      annotation_font_color=MUTED)
+                      annotation_text=f"{name} watch threshold {thr:.1%}", annotation_position=style[label]["pos"],
+                      annotation_font_color=SERIES[label])  # Cho: label in its series colour, not grey
         fig.add_trace(go.Scatter(
             x=pt.day_of_stay, y=pt[f"p_{label}"] * 100, name=f"{name} risk", mode="lines+markers",
-            line=dict(color=SERIES[label], width=2), marker=dict(size=8), customdata=pt.careunit,
+            line=dict(color=SERIES[label], width=2),
+            marker=dict(size=style[label]["size"], symbol=style[label]["symbol"],
+                        line=dict(width=2, color=SERIES[label]), color=style[label]["fill"]),
+            customdata=pt.careunit,
             hovertemplate=f"{name} risk %{{y:.1f}}%<br>day %{{x:.1f}} · %{{customdata}}<extra></extra>",
         ))
     if marker_day is not None:
@@ -289,31 +297,35 @@ def render_scored() -> None:
 
     # drivers
     st.subheader("What drives the score")
-    day_labels = [f"Day {d:.1f}" for d in pt.day_of_stay]
-    default_i = len(pt) - 1
-    if (snap := st.session_state.get("selected_snapshot")) is not None and (pt.snapshot_time == snap).any():
-        default_i = int(np.flatnonzero(pt.snapshot_time == snap)[0])
-    d1, d2 = st.columns([3, 1])
-    pick = d1.select_slider("Snapshot", options=range(len(pt)), value=default_i,
-                            format_func=lambda i: day_labels[i], disabled=len(pt) == 1)
-    h = d2.radio("Horizon", list(HORIZONS), horizontal=True, key="detail_horizon")
-    label = HORIZONS[h]
-    row = pt.iloc[[pick]]
-    contrib = contributions(label, row).iloc[0]
-    top = contrib.reindex(contrib.abs().sort_values(ascending=False).index[:12])[::-1]
-    values = [fmt_value(f, row.iloc[0][f]) for f in top.index]
-    st.caption(f"{day_labels[pick]} · {h} risk **{row.iloc[0][f'p_{label}']:.1%}**. Bars show how much each "
-               "feature pushes this patient's score up (red) or down (blue) relative to the average ward patient, "
-               "in log-odds. Twelve largest shown.")
-    fig = go.Figure(go.Bar(
-        x=top.values, y=[f"{pretty(f)} = {v}" for f, v in zip(top.index, values)], orientation="h",
-        marker_color=[RAISES if v > 0 else LOWERS for v in top.values],
-        hovertemplate="%{y}<br>contribution %{x:+.3f} log-odds<extra></extra>",
-    ))
-    fig.add_vline(x=0, line=dict(color=MUTED, width=1))
-    fig.update_layout(height=40 * len(top) + 60, margin=dict(l=0, r=10, t=10, b=40), bargap=0.35,
-                      xaxis_title="Contribution to risk (log-odds)  ← lowers · raises →", yaxis_title=None)
-    st.plotly_chart(fig, width="stretch")
+    day_labels = [f"Day {d:.1f}" for d in pt.day_of_stay]  # Cho: also used by the medication table below
+    if not drivers_available():  # Cho: test scores come from the train+val refit, which is not saved as a file
+        st.info("Risk drivers are not shown on the test split: they are computed from the saved train-only "
+                "model, so they would not match the test scores.")
+    else:
+        default_i = len(pt) - 1
+        if (snap := st.session_state.get("selected_snapshot")) is not None and (pt.snapshot_time == snap).any():
+            default_i = int(np.flatnonzero(pt.snapshot_time == snap)[0])
+        d1, d2 = st.columns([3, 1])
+        pick = d1.select_slider("Snapshot", options=range(len(pt)), value=default_i,
+                                format_func=lambda i: day_labels[i], disabled=len(pt) == 1)
+        h = d2.radio("Horizon", list(HORIZONS), horizontal=True, key="detail_horizon")
+        label = HORIZONS[h]
+        row = pt.iloc[[pick]]
+        contrib = contributions(label, row).iloc[0]
+        top = contrib.reindex(contrib.abs().sort_values(ascending=False).index[:12])[::-1]
+        values = [fmt_value(f, row.iloc[0][f]) for f in top.index]
+        st.caption(f"{day_labels[pick]} · {h} risk **{row.iloc[0][f'p_{label}']:.1%}**. Bars show how much each "
+                   "feature pushes this patient's score up (red) or down (blue) relative to the average ward patient, "
+                   "in log-odds. Twelve largest shown.")
+        fig = go.Figure(go.Bar(
+            x=top.values, y=[f"{pretty(f)} = {v}" for f, v in zip(top.index, values)], orientation="h",
+            marker_color=[RAISES if v > 0 else LOWERS for v in top.values],
+            hovertemplate="%{y}<br>contribution %{x:+.3f} log-odds<extra></extra>",
+        ))
+        fig.add_vline(x=0, line=dict(color=MUTED, width=1))
+        fig.update_layout(height=40 * len(top) + 60, margin=dict(l=0, r=10, t=10, b=40), bargap=0.35,
+                          xaxis_title="Contribution to risk (log-odds)  ← lowers · raises →", yaxis_title=None)
+        st.plotly_chart(fig, width="stretch")
 
     # labs
     st.subheader("Lab trends")

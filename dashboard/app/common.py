@@ -26,6 +26,23 @@ CFG = load_config()
 ART = CFG["paths"]["artifacts"] / "lgbm"
 HORIZONS = {"24 h": "y_24h", "48 h": "y_48h"}
 
+# Cho: data-split switch. Validation stays the default; "Test" reads the locked final-evaluation scores
+# (artifacts/lgbm/test_prediction.parquet, written from results/m6_test_predictions.csv).
+SPLITS = {"Validation": "val", "Test": "test"}
+SPLIT_NAMES = {"val": "validation", "test": "test"}
+_ROOT = Path(__file__).resolve().parents[1]
+TEST_RESULTS = _ROOT / "results" / "m6_test_results.csv"  # Cho: aggregate test metrics from final_eval.py
+VAL_OPERATING_POINTS = _ROOT / "reports" / "tables" / "operating_points_val.csv"  # Cho: cutoffs frozen on validation
+
+
+def active_split() -> str:
+    """'val' or 'test', from the sidebar switch in dashboard.py (default: validation)."""
+    return SPLITS.get(st.session_state.get("data_split", "Validation"), "val")
+
+
+def split_name() -> str:
+    return SPLIT_NAMES[active_split()]
+
 # reference palette (dataviz skill): categorical slots 1-2, diverging poles, status critical
 SERIES = {"y_24h": "#2a78d6", "y_48h": "#eb6834"}
 RAISES, LOWERS = "#e34948", "#2a78d6"
@@ -132,20 +149,29 @@ def fmt_value(feature: str, value) -> str:
 
 
 def require_artifacts() -> None:
-    needed = [ART / "val_predictions.parquet", ART / "categories.json",
+    # Cho: the scores file depends on the active split; test mode also needs the aggregate test results
+    scores = "test_prediction.parquet" if active_split() == "test" else "val_predictions.parquet"
+    needed = [ART / scores, ART / "categories.json",
               *(ART / label / f for label in LABELS for f in ("model.joblib", "threshold.json"))]
+    if active_split() == "test":
+        needed += [TEST_RESULTS, VAL_OPERATING_POINTS]
     missing = [p for p in needed if not p.exists()]
     if missing:
+        if active_split() == "test":  # Cho
+            st.error("Test outputs not found: " + ", ".join(f"`{p.name}`" for p in missing))
+            st.stop()
         st.error("Model outputs not found. Run this first, from the repository root:\n\n"
                  "`python -m icu_forecast.models.score`")
         st.stop()
 
 
-@st.cache_data(show_spinner="Loading validation snapshots…")
-def load_val() -> pd.DataFrame:
+@st.cache_data(show_spinner="Loading snapshots…")
+def load_data(split: str) -> pd.DataFrame:
+    """Scored snapshots of one split ('val' or 'test'); the cache key includes the split."""  # Cho
     df = load_features(CFG)
-    df = df[df.split == "val"]
-    preds = pd.read_parquet(ART / "val_predictions.parquet").drop(columns=["subject_id", "careunit", "curr_service", *LABELS])
+    df = df[df.split == split]
+    scores = "test_prediction.parquet" if split == "test" else "val_predictions.parquet"  # Cho
+    preds = pd.read_parquet(ART / scores).drop(columns=["subject_id", "careunit", "curr_service", *LABELS])
     df = df.merge(preds, on=["hadm_id", "snapshot_time"], how="inner", validate="one_to_one")
     cohort = pd.read_parquet(CFG["paths"]["processed"] / "cohort.parquet",
                              columns=["hadm_id", "admittime", "dischtime", "deathtime", "first_icu_time"])
@@ -153,7 +179,43 @@ def load_val() -> pd.DataFrame:
     df["day_of_stay"] = df.hours_since_admit / 24
     df["age_band"] = pd.cut(df.age, AGE_BINS, labels=AGE_LABELS, right=False)
     df["hours_to_icu"] = (df.first_icu_time - df.snapshot_time).dt.total_seconds() / 3600
+    if split == "test":
+        # Cho: the flag columns in the file used the threshold recorded in final_eval.py's run (24h 0.01775).
+        # Re-flag with the cutoff frozen on validation (threshold.json, 24h 0.01809) so every page and
+        # operating_points() use one cutoff.
+        frozen = load_thresholds()
+        for label in LABELS:
+            df[f"flag_{label}"] = (df[f"p_{label}"] >= frozen[label]["threshold"]).astype("int8")
     return df.reset_index(drop=True)
+
+
+def load_val() -> pd.DataFrame:
+    """Scored snapshots of the split selected in the sidebar. (Name kept so the pages need no change.)"""  # Cho
+    return load_data(active_split())
+
+
+def drivers_available() -> bool:
+    """Cho: risk drivers come from artifacts/lgbm/*/model.joblib (train-only fit). The test scores were made by
+    the train+val refit, which is not saved as a file, so drivers would not match the test scores."""
+    return active_split() == "val"
+
+
+@st.cache_data
+def test_results(label: str) -> dict:
+    """Cho: the final model's row of results/m6_test_results.csv (aggregate test metrics) for one horizon."""
+    r = pd.read_csv(TEST_RESULTS)
+    return r[(r.horizon == label) & r.model.str.contains("LightGBM")].iloc[0].to_dict()
+
+
+def split_info(label: str) -> dict:
+    """Cho: n, prevalence, ROC-AUC and PR-AUC of the ACTIVE split, for the base rate and the reliability text.
+    Validation: threshold.json. Test: n and prevalence from the scored snapshots, AUCs from m6_test_results.csv."""
+    if active_split() == "val":
+        t = load_thresholds()[label]
+        return {k: t[k] for k in ("n", "prevalence", "roc_auc", "pr_auc")}
+    df, res = load_data("test"), test_results(label)
+    return {"n": len(df), "prevalence": float(df[label].mean()),
+            "roc_auc": res["roc_auc_test"], "pr_auc": res["pr_auc_test"]}
 
 
 @st.cache_data(show_spinner="Loading admission history…")
@@ -204,15 +266,26 @@ TIME_BINS = [0, 6, 12, 24, 48]  # hours from the snapshot to the ICU transfer
 MIN_GROUP_N, MIN_POSITIVES = 200, 20
 
 
-@st.cache_data
 def operating_points(label: str) -> pd.DataFrame:
-    """Alert-volume vs. missed-transfer trade-off on the validation split: watchlist = top X% of risk scores."""
-    df = load_val()
+    return _operating_points(label, active_split())  # Cho: split is part of the cache key
+
+
+@st.cache_data
+def _operating_points(label: str, split: str) -> pd.DataFrame:
+    """Alert-volume vs. missed-transfer trade-off: watchlist = top X% of risk scores.
+
+    Validation: cutoffs are the top-X% quantiles of the validation scores themselves.
+    Test: cutoffs are the validation ones (operating_points_val.csv), applied unchanged; only the metrics
+    (recall, precision, alerts) come from the test scores."""  # Cho
+    df = load_data(split)
     p, y = df[f"p_{label}"].to_numpy(), df[label].to_numpy().astype(bool)
+    frozen = pd.read_csv(VAL_OPERATING_POINTS) if split == "test" else None  # Cho
     rows = []
     for frac in OPERATING_FRACS:
         k = int(np.ceil(frac * len(p)))
         thr = float(np.sort(p)[::-1][k - 1])  # same cutoff rule as models/score.py
+        if frozen is not None:  # Cho: never recompute the cutoff on the test scores
+            thr = float(frozen[(frozen.label == label) & np.isclose(frozen.top_frac, frac)].threshold.iloc[0])
         flag = p >= thr
         tp = int((y & flag).sum())
         rows.append({"top_frac": frac, "threshold": thr, "recall": tp / y.sum(), "precision": tp / flag.sum(),
@@ -240,14 +313,18 @@ def drivers_text(contrib: pd.Series, values: pd.Series, n: int = 3) -> str:
     return " · ".join(f"{pretty(f)} {fmt_value(f, values[f])}" for f in top.index)
 
 
-@st.cache_data
 def group_stats(label: str, threshold: float, by: tuple[str, ...]) -> pd.DataFrame:
-    """Validation-split flag rate, recall and precision per group (one or two grouping columns).
+    return _group_stats(label, threshold, by, active_split())  # Cho: split is part of the cache key
+
+
+@st.cache_data
+def _group_stats(label: str, threshold: float, by: tuple[str, ...], split: str) -> pd.DataFrame:
+    """Flag rate, recall and precision per group (one or two grouping columns) on the active split.
 
     A snapshot is flagged when its risk is at or above `threshold`. `small` marks groups with
     fewer than MIN_GROUP_N snapshots or MIN_POSITIVES transfers, whose rates are noisy.
     """
-    df = load_val()
+    df = load_data(split)
     keys = [df[c] if isinstance(df[c].dtype, pd.CategoricalDtype) else df[c].fillna("missing") for c in by]
     d = pd.DataFrame({"y": df[label].astype(bool), "f": df[f"p_{label}"] >= threshold})
     d["tp"] = d.y & d.f
@@ -261,10 +338,14 @@ def group_stats(label: str, threshold: float, by: tuple[str, ...]) -> pd.DataFra
     return out
 
 
-@st.cache_data
 def time_recall(label: str, threshold: float) -> pd.DataFrame:
+    return _time_recall(label, threshold, active_split())  # Cho: split is part of the cache key
+
+
+@st.cache_data
+def _time_recall(label: str, threshold: float, split: str) -> pd.DataFrame:
     """Recall among transferred patients by how soon the transfer happens after the snapshot."""
-    df = load_val()
+    df = load_data(split)
     horizon = int(label[2:-1])
     pos = df[df[label].astype(bool)]
     band = pd.cut(pos.hours_to_icu, [b for b in TIME_BINS if b <= horizon] or [0, horizon], include_lowest=True)

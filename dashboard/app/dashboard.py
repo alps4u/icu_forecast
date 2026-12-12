@@ -11,6 +11,8 @@ from pathlib import Path
 
 import streamlit as st
 
+from common import SPLITS, active_split, split_name  # Cho: data-split switch
+
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 
 st.set_page_config(page_title="ICU Transfer Watchlist", page_icon=":material/monitor_heart:", layout="wide")
@@ -37,8 +39,17 @@ pages = st.navigation([
     st.Page("pages/patient_detail.py", title="Patient detail", icon=":material/person:"),
     st.Page("pages/recommendation.py", title="Recommendation", icon=":material/smart_toy:"),
 ])
+# Cho: data-split switch shared by every page (the widget lives in the entry point so it persists across pages)
+st.sidebar.radio("Data split", list(SPLITS), key="data_split", horizontal=True,
+                 help="Validation: the split used to choose settings and cutoffs. "
+                      "Test: the locked split, scored once by the final model (results/m6_test_predictions.csv). "
+                      "Cutoffs are always the ones fixed on validation.")
 st.sidebar.caption(
-    "Research prototype (IE7275 Group A) on MIMIC-IV v3.1 validation-split patients. "
+    f"Research prototype (IE7275 Group A) on MIMIC-IV v3.1 {split_name()}-split patients. "  # Cho
     "Not for clinical use. Local use only, under the PhysioNet data use agreement."
 )
+if active_split() == "test":  # Cho
+    st.warning("**Test split (final evaluation).** Read-only: do not change any setting, cutoff or model in "
+               "response to these numbers. Risk drivers are hidden because the test scores come from the "
+               "train+val refit, which is not saved as a file.", icon=":material/lock:")
 pages.run()
