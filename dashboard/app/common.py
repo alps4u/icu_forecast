@@ -30,7 +30,7 @@ HORIZONS = {"24 h": "y_24h", "48 h": "y_48h"}
 # (artifacts/lgbm/test_prediction.parquet, written from results/m6_test_predictions.csv).
 SPLITS = {"Validation": "val", "Test": "test"}
 SPLIT_NAMES = {"val": "validation", "test": "test"}
-_ROOT = Path(__file__).resolve().parents[1]
+from icu_forecast.config import ROOT as _ROOT
 TEST_RESULTS = _ROOT / "results" / "m6_test_results.csv"  # Cho: aggregate test metrics from final_eval.py
 VAL_OPERATING_POINTS = _ROOT / "reports" / "tables" / "operating_points_val.csv"  # Cho: cutoffs frozen on validation
 
