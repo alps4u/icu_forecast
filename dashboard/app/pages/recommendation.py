@@ -18,6 +18,7 @@ def _pick(options: list[str], preferred, fallback: str) -> int:
     return options.index(fallback) if fallback in options else 0
 
 
+# ---- Setup: feature schema, Gemini settings and session state ----
 require_artifacts()
 spec = load_spec()
 settings = gemini_settings()
@@ -37,8 +38,10 @@ if prefill is not None:
     st.session_state.pop("rec_suggestion", None)
     for lab in FORM_LABS:
         st.session_state.pop(f"rec_lab_{lab}", None)  # keyed lab widgets: drop any previously typed values
+# Form defaults come from the last entered or prefilled patient
 defaults = st.session_state.rec_entry or {}
 
+# Canned questions offered as chips in the chat
 SUGGESTIONS = {  # id: (chip label, prompt sent)
     "summary": (":material/summarize: Summarize risk and recommendations",
                 "Summarize this patient's ICU-transfer risk for both horizons -- stating the predicted risk, "
@@ -51,6 +54,7 @@ SUGGESTIONS = {  # id: (chip label, prompt sent)
                 "Explain which factors drive this patient's predicted risk and which of them could be acted on."),
 }
 
+# ---- Page header and data-privacy warning ----
 st.title("Recommendation")
 st.caption("Enter a ward patient's current data. The LightGBM models score it, and Gemini suggests next steps "
            "based on that score. Research prototype, not for clinical use.")
@@ -60,6 +64,7 @@ st.warning(
     "agreement (for example, Vertex AI with data retention turned off).",
     title="Data leaves this machine", icon=":material/cloud_upload:")
 
+# Layout: patient form (left), risk and chat (right)
 form_col, chat_col = st.columns([2, 3], gap="large")
 
 # ------------------------------------------------------------------------------------------- patient form
@@ -162,6 +167,10 @@ with chat_col:
         st.caption("Raises 24 h risk most: " + " · ".join(pretty(f) for f, _ in raises[:3]))
 
     st.subheader("Ask about this patient")
+    st.markdown(":red[The answers below are recommendations from Gemini to review further monitoring and "
+                "medication changes, based on this project's prediction (the risk scores above). If you ask to "
+                "predict a patient's risk, its answer is based on the foundation model, "
+                "so it may differ from this project's analysis.]")
     if not gemini_ready(settings):
         st.info(
             "Add your Gemini API key to `.streamlit/secrets.toml` (copy `.streamlit/secrets.toml.example`), "

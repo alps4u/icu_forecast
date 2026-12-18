@@ -5,17 +5,17 @@ so it does not change when a new census is drawn. Cutoffs follow the chosen aler
 """
 
 import numpy as np
-import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from common import (AGE_LABELS, CAREUNIT_NAMES, HORIZONS, MIN_GROUP_N, MIN_POSITIVES, MUTED, SERIES, active_split,
-                    group_stats, load_val, operating_points, require_artifacts, split_name, test_results,
-                    time_recall)
+from common import (AGE_LABELS, CAREUNIT_NAMES, HORIZONS, MIN_GROUP_N, MIN_POSITIVES, MUTED, SERIES,
+                    group_stats, load_val, operating_points, require_artifacts, split_name, time_recall)
 
+# ---- Load scored snapshots for the active split ----
 require_artifacts()
 df = load_val()
 
+# ---- Sidebar controls: horizon and alert level ----
 with st.sidebar:
     st.header("Analysis settings")
     horizon = st.radio("Prediction horizon", list(HORIZONS), horizontal=True, key="ga_horizon",
@@ -28,12 +28,14 @@ with st.sidebar:
                                       "transfers. It sets the cutoff behind recall, precision and flagged share. "
                                       "On the test split the validation cutoff is applied unchanged.")  # Cho
 
+# ---- Operating point (cutoff, recall, precision) for the chosen alert level ----
 label = HORIZONS[horizon]
 ops = operating_points(label)
 op = ops[np.isclose(ops.top_frac, alert_pct / 100)].iloc[0]
 threshold = float(op.threshold)
 color = SERIES[label]
 
+# ---- Header, and aggregate final-test results when the test split is active ----
 st.title("Group analysis")
 st.caption(f"{split_name().capitalize()} split, {len(df):,} ward-day snapshots from {df.subject_id.nunique():,} patients. "  # Cho
            f"A snapshot is flagged at a risk of **{threshold:.1%}** or higher (top {alert_pct}%), "
@@ -41,16 +43,7 @@ st.caption(f"{split_name().capitalize()} split, {len(df):,} ward-day snapshots f
            f"Groups with fewer than {MIN_GROUP_N} snapshots or {MIN_POSITIVES} transfers are shown in grey: "
            "their rates are noisy.")
 
-if active_split() == "test":  # Cho: aggregate results of the single final test run (results/m6_test_results.csv)
-    res = test_results(label)
-    met = res["meets_success_criterion"]
-    st.info(f"**Final test evaluation, {horizon}** (m6_test_results.csv): ROC-AUC {res['roc_auc_test']:.3f}, "
-            f"PR-AUC {res['pr_auc_test']:.3f} (95% CI {res['pr_auc_test_ci_lo']:.3f}-{res['pr_auc_test_ci_hi']:.3f}), "
-            f"precision at recall 0.30: {res['precision_at_recall30_test']:.3f}. "
-            + ("" if pd.isna(met) else
-               f"M4 success criterion (precision >= 10% at recall >= 30%): **{'met' if bool(met) else 'not met'}**. ")
-            + "The cutoffs below are the ones fixed on the validation split.", icon=":material/fact_check:")
-
+# ---- Overall metrics at the chosen alert level ----
 cols = st.columns(3)
 cols[0].metric("Transfers caught (recall)", f"{op.recall:.1%}")
 cols[1].metric("Flagged who are transferred (precision)", f"{op.precision:.1%}")
@@ -61,6 +54,7 @@ MEASURES = {"Recall (transfers caught)": ("recall", "Recall"),
             "Precision (flagged who are transferred)": ("precision", "Precision"),
             "Flagged share": ("flag_rate", "Share of snapshots flagged")}
 
+# ---- Tabs: per-group performance and ward x age heatmap ----
 tab_perf, tab_heat = st.tabs(["Performance by group", "Ward × age heatmap"])
 
 
@@ -127,6 +121,7 @@ def bar(g, name_col: str, value_col: str, title: str, height: int | None = None,
     st.plotly_chart(fig, width="stretch")
 
 
+# ---- Tab 1: recall / precision / flagged share by ward, age, sex, service and time to transfer ----
 with tab_perf:
     metric = st.radio("Measure", list(MEASURES), horizontal=True)
     col, axis = MEASURES[metric]
@@ -161,6 +156,7 @@ with tab_perf:
                       xaxis_title="Hours from snapshot to ICU transfer")
     st.plotly_chart(fig, width="stretch")
 
+# ---- Tab 2: heatmap of the chosen measure by ward and age band ----
 with tab_heat:
     hm_metric = st.radio("Measure", list(MEASURES), index=2, horizontal=True, key="hm_metric")
     hm_col, _ = MEASURES[hm_metric]
@@ -196,6 +192,7 @@ with tab_heat:
         st.caption("Wards with fewer than "
                    f"{MIN_GROUP_N} snapshots in total are not listed. Blank cells are too small to read reliably.")
 
+# ---- Explanation of the measures ----
 with st.expander("How to read the measures", icon=":material/info:"):
     st.markdown(f"""**The three measures, in order of importance** (current setting: {horizon}, top {alert_pct}%)
 

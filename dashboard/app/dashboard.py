@@ -13,6 +13,7 @@ import streamlit as st
 
 from common import SPLITS, active_split, split_name  # Cho: data-split switch
 
+# Paths and page configuration
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 
 st.set_page_config(page_title="ICU Transfer Watchlist", page_icon=":material/monitor_heart:", layout="wide")
@@ -33,6 +34,7 @@ st.html("""<style>
 [data-testid="stMainBlockContainer"] h1 { padding-top: 0 !important; }
 </style>""")
 
+# Multipage navigation: Watchlist (default), Group analysis, Patient detail, Recommendation
 pages = st.navigation([
     st.Page("pages/watchlist.py", title="Watchlist", icon=":material/format_list_numbered:", default=True),
     st.Page("pages/group_analysis.py", title="Group analysis", icon=":material/analytics:"),
@@ -40,16 +42,19 @@ pages = st.navigation([
     st.Page("pages/recommendation.py", title="Recommendation", icon=":material/smart_toy:"),
 ])
 # Cho: data-split switch shared by every page (the widget lives in the entry point so it persists across pages)
+# Sidebar: data-split switch and research-prototype disclaimer, shown on every page
 st.sidebar.radio("Data split", list(SPLITS), key="data_split", horizontal=True,
-                 help="Validation: the split used to choose settings and cutoffs. "
-                      "Test: the locked split, scored once by the final model (results/m6_test_predictions.csv). "
+                 help="Validation: the split used to choose settings and cutoffs "
+                      "(scores from tune.py, results/m5_val_predictions.csv). "
+                      "Test: the locked split, scored once by the final model "
+                      "(scores from final_eval.py, results/m6_test_predictions.csv). "
                       "Cutoffs are always the ones fixed on validation.")
 st.sidebar.caption(
     f"Research prototype (IE7275 Group A) on MIMIC-IV v3.1 {split_name()}-split patients. "  # Cho
     "Not for clinical use. Local use only, under the PhysioNet data use agreement."
 )
+# Banner reminding that the test split is read-only; then run the selected page
 if active_split() == "test":  # Cho
     st.warning("**Test split (final evaluation).** Read-only: do not change any setting, cutoff or model in "
-               "response to these numbers. Risk drivers are hidden because the test scores come from the "
-               "train+val refit, which is not saved as a file.", icon=":material/lock:")
+               "response to these numbers.", icon=":material/lock:")
 pages.run()

@@ -1,7 +1,8 @@
 """Shared loaders, labels, and model helpers for the Streamlit dashboard.
 
-Everything here reads the outputs of `python -m icu_forecast.models.score`
-(artifacts/lgbm/) plus the processed feature table; the dashboard never trains.
+Validation scores are read from tune.py's results/m5_val_predictions.csv and test scores from
+final_eval.py's results/m6_test_predictions.csv, plus the processed feature table; the dashboard never trains.
+(artifacts/lgbm/ from `icu_forecast.models.score` only serves the Recommendation page.)
 """
 
 import json
@@ -19,20 +20,30 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from icu_forecast.config import load_config
+from sklearn.metrics import average_precision_score, roc_auc_score
+
+from icu_forecast.config import ROOT, load_config
 from icu_forecast.prepare import LABELS, load_features, to_tree_frame
 
 CFG = load_config()
 ART = CFG["paths"]["artifacts"] / "lgbm"
 HORIZONS = {"24 h": "y_24h", "48 h": "y_48h"}
 
-# Cho: data-split switch. Validation stays the default; "Test" reads the locked final-evaluation scores
-# (artifacts/lgbm/test_prediction.parquet, written from results/m6_test_predictions.csv).
+# Cho: data-split switch. Validation stays the default.
+#   Validation scores come from tune.py  (results/m5_val_predictions.csv, M5 tuned LightGBM, fit on train only).
+#   Test scores come from final_eval.py  (results/m6_test_predictions.csv, final train+val refit, scored once).
+# Cutoffs are fixed on the validation scores and applied unchanged to test.
 SPLITS = {"Validation": "val", "Test": "test"}
 SPLIT_NAMES = {"val": "validation", "test": "test"}
-from icu_forecast.config import ROOT as _ROOT
-TEST_RESULTS = _ROOT / "results" / "m6_test_results.csv"  # Cho: aggregate test metrics from final_eval.py
-VAL_OPERATING_POINTS = _ROOT / "reports" / "tables" / "operating_points_val.csv"  # Cho: cutoffs frozen on validation
+RESULTS = ROOT / "results"
+VAL_PREDICTIONS = RESULTS / "m5_val_predictions.csv"  # tune.py
+TEST_PREDICTIONS = RESULTS / "m6_test_predictions.csv"  # final_eval.py
+TEST_RESULTS = RESULTS / "m6_test_results.csv"  # final_eval.py: aggregate test metrics
+# score column of each horizon inside the two prediction files
+SCORE_COLS = {"val": {"y_24h": "p_lgbm_m5_tuned_y_24h", "y_48h": "p_lgbm_m5_tuned_y_48h"},
+              "test": {"y_24h": "p_lgbm_y_24h", "y_48h": "p_lgbm_y_48h"}}
+PREDICTION_FILES = {"val": VAL_PREDICTIONS, "test": TEST_PREDICTIONS}
+WATCHLIST_FRAC = 0.10  # the default watchlist is the top 10% of validation risk scores
 
 
 def active_split() -> str:
@@ -41,6 +52,7 @@ def active_split() -> str:
 
 
 def split_name() -> str:
+    """Display name of the active split (for page text)."""
     return SPLIT_NAMES[active_split()]
 
 # reference palette (dataviz skill): categorical slots 1-2, diverging poles, status critical
@@ -123,6 +135,7 @@ BINARY = {"gender_male", "prior_icu_any", *(f"hx_{k}" for k in COMORBIDITIES)}
 
 
 def pretty(feature: str) -> str:
+    """Human-readable label for a model feature name (lab, history, drug-order and other patterns)."""
     if feature in NAMES:
         return NAMES[feature]
     if feature.startswith("hx_"):
@@ -137,6 +150,7 @@ def pretty(feature: str) -> str:
 
 
 def fmt_value(feature: str, value) -> str:
+    """Format a feature value for display: missing, yes/no for binaries, signed for deltas, else 3 significant digits."""
     if value is None or (isinstance(value, float) and np.isnan(value)) or value is pd.NA:
         return "not measured" if feature.endswith(("_last", "_delta")) else "missing"
     if feature in BINARY:
@@ -149,19 +163,20 @@ def fmt_value(feature: str, value) -> str:
 
 
 def require_artifacts() -> None:
-    # Cho: the scores file depends on the active split; test mode also needs the aggregate test results
-    scores = "test_prediction.parquet" if active_split() == "test" else "val_predictions.parquet"
-    needed = [ART / scores, ART / "categories.json",
+    """Check the model/score files for the active split exist; stop the page with instructions if not."""
+    # Cho: validation scores come from tune.py, test scores from final_eval.py. Cutoffs need the validation
+    # scores, so test mode needs both files. categories.json / model.joblib / threshold.json (score.py) only
+    # serve the Recommendation page's hand-entered patient.
+    needed = [VAL_PREDICTIONS, ART / "categories.json",
               *(ART / label / f for label in LABELS for f in ("model.joblib", "threshold.json"))]
     if active_split() == "test":
-        needed += [TEST_RESULTS, VAL_OPERATING_POINTS]
+        needed += [TEST_PREDICTIONS, TEST_RESULTS]
     missing = [p for p in needed if not p.exists()]
     if missing:
-        if active_split() == "test":  # Cho
-            st.error("Test outputs not found: " + ", ".join(f"`{p.name}`" for p in missing))
-            st.stop()
-        st.error("Model outputs not found. Run this first, from the repository root:\n\n"
-                 "`python -m icu_forecast.models.score`")
+        st.error("Model outputs not found: " + ", ".join(f"`{p.name}`" for p in missing) + "\n\n"
+                 "Validation scores: `python -m icu_forecast.models.tune`. "
+                 "Test scores and the final pipeline: `python -m icu_forecast.models.final_eval`. "
+                 "Recommendation-page models: `python -m icu_forecast.models.score`.")
         st.stop()
 
 
@@ -170,23 +185,48 @@ def load_data(split: str) -> pd.DataFrame:
     """Scored snapshots of one split ('val' or 'test'); the cache key includes the split."""  # Cho
     df = load_features(CFG)
     df = df[df.split == split]
-    scores = "test_prediction.parquet" if split == "test" else "val_predictions.parquet"  # Cho
-    preds = pd.read_parquet(ART / scores).drop(columns=["subject_id", "careunit", "curr_service", *LABELS])
+    preds = _read_scores(split)
+    n_split = len(df)
     df = df.merge(preds, on=["hadm_id", "snapshot_time"], how="inner", validate="one_to_one")
+    if len(df) != n_split:
+        raise ValueError(f"{PREDICTION_FILES[split].name} covers {len(df):,} of the {n_split:,} {split} snapshots")
     cohort = pd.read_parquet(CFG["paths"]["processed"] / "cohort.parquet",
                              columns=["hadm_id", "admittime", "dischtime", "deathtime", "first_icu_time"])
     df = df.merge(cohort, on="hadm_id", how="left", validate="many_to_one")
     df["day_of_stay"] = df.hours_since_admit / 24
     df["age_band"] = pd.cut(df.age, AGE_BINS, labels=AGE_LABELS, right=False)
     df["hours_to_icu"] = (df.first_icu_time - df.snapshot_time).dt.total_seconds() / 3600
-    if split == "test":
-        # Cho: the flag columns in the file used the threshold recorded in final_eval.py's run (24h 0.01775).
-        # Re-flag with the cutoff frozen on validation (threshold.json, 24h 0.01809) so every page and
-        # operating_points() use one cutoff.
-        frozen = load_thresholds()
-        for label in LABELS:
-            df[f"flag_{label}"] = (df[f"p_{label}"] >= frozen[label]["threshold"]).astype("int8")
+    # Cho: flag with the cutoff fixed on the validation scores (top 10%), for both splits, so every page and
+    # operating_points() use one cutoff and test never sets its own.
+    frozen = val_summary()
+    for label in LABELS:
+        df[f"flag_{label}"] = (df[f"p_{label}"] >= frozen[label]["threshold"]).astype("int8")
     return df.reset_index(drop=True)
+
+
+def _read_scores(split: str) -> pd.DataFrame:
+    """hadm_id, snapshot_time and p_<label> for one split, read from tune.py's (val) or final_eval.py's (test) CSV."""
+    raw = pd.read_csv(PREDICTION_FILES[split], parse_dates=["snapshot_time"])
+    out = raw[["hadm_id", "snapshot_time"]].copy()
+    for label, col in SCORE_COLS[split].items():
+        out[f"p_{label}"] = raw[col]
+    return out
+
+
+@st.cache_data
+def val_summary() -> dict:
+    """Per horizon, from tune.py's validation scores: the watchlist cutoff (top 10%), n, prevalence, ROC-AUC, PR-AUC.
+
+    Same cutoff rule as models/score.py (the k-th highest score), but on the M5 tuned model's scores.
+    These cutoffs are the ones applied unchanged to the test split."""
+    preds = pd.read_csv(VAL_PREDICTIONS)
+    out = {}
+    for label in LABELS:
+        p, y = preds[SCORE_COLS["val"][label]].to_numpy(), preds[label].to_numpy()
+        k = int(np.ceil(WATCHLIST_FRAC * len(p)))
+        out[label] = {"threshold": float(np.sort(p)[::-1][k - 1]), "n": len(p), "prevalence": float(y.mean()),
+                      "roc_auc": float(roc_auc_score(y, p)), "pr_auc": float(average_precision_score(y, p))}
+    return out
 
 
 def load_val() -> pd.DataFrame:
@@ -195,9 +235,10 @@ def load_val() -> pd.DataFrame:
 
 
 def drivers_available() -> bool:
-    """Cho: risk drivers come from artifacts/lgbm/*/model.joblib (train-only fit). The test scores were made by
-    the train+val refit, which is not saved as a file, so drivers would not match the test scores."""
-    return active_split() == "val"
+    """Cho: risk drivers would come from artifacts/lgbm/*/model.joblib (score.py's train-only fit). Neither the
+    validation scores (tune.py's M5 tuned model, not saved) nor the test scores (final_eval.py's train+val
+    refit, not saved) come from that model, so drivers would not match the scores shown. Hidden on both splits."""
+    return False
 
 
 @st.cache_data
@@ -209,9 +250,9 @@ def test_results(label: str) -> dict:
 
 def split_info(label: str) -> dict:
     """Cho: n, prevalence, ROC-AUC and PR-AUC of the ACTIVE split, for the base rate and the reliability text.
-    Validation: threshold.json. Test: n and prevalence from the scored snapshots, AUCs from m6_test_results.csv."""
+    Validation: val_summary() (tune.py scores). Test: n and prevalence from the scored snapshots, AUCs from m6_test_results.csv."""
     if active_split() == "val":
-        t = load_thresholds()[label]
+        t = val_summary()[label]
         return {k: t[k] for k in ("n", "prevalence", "roc_auc", "pr_auc")}
     df, res = load_data("test"), test_results(label)
     return {"n": len(df), "prevalence": float(df[label].mean()),
@@ -243,17 +284,20 @@ def admission_rows(table: str, hadm_id: int) -> pd.DataFrame:
 
 @st.cache_data(show_spinner=False)
 def icd_titles() -> pd.Series:
+    """ICD code -> long diagnosis title lookup from the raw dictionary table."""
     d = pd.read_csv(CFG["paths"]["raw"] / "hosp" / "d_icd_diagnoses.csv.gz", dtype={"icd_code": str})
     return d.drop_duplicates("icd_code").set_index("icd_code").long_title
 
 
 @st.cache_resource
 def load_models() -> dict:
+    """Load the saved LightGBM model per horizon (cached across reruns)."""
     return {label: joblib.load(ART / label / "model.joblib") for label in LABELS}
 
 
 @st.cache_data
 def load_thresholds() -> dict:
+    """Load each horizon's watchlist threshold and validation metrics from threshold.json."""
     return {label: json.loads((ART / label / "threshold.json").read_text(encoding="utf-8")) for label in LABELS}
 
 
@@ -267,6 +311,7 @@ MIN_GROUP_N, MIN_POSITIVES = 200, 20
 
 
 def operating_points(label: str) -> pd.DataFrame:
+    """Alert-volume vs. recall trade-off table for the active split (see _operating_points)."""
     return _operating_points(label, active_split())  # Cho: split is part of the cache key
 
 
@@ -274,18 +319,16 @@ def operating_points(label: str) -> pd.DataFrame:
 def _operating_points(label: str, split: str) -> pd.DataFrame:
     """Alert-volume vs. missed-transfer trade-off: watchlist = top X% of risk scores.
 
-    Validation: cutoffs are the top-X% quantiles of the validation scores themselves.
-    Test: cutoffs are the validation ones (operating_points_val.csv), applied unchanged; only the metrics
-    (recall, precision, alerts) come from the test scores."""  # Cho
+    Cutoffs are the top-X% quantiles of the validation scores (tune.py's m5_val_predictions.csv), for both splits;
+    on test they are applied unchanged and only the metrics (recall, precision, alerts) come from the
+    test scores (final_eval.py's m6_test_predictions.csv)."""  # Cho
     df = load_data(split)
     p, y = df[f"p_{label}"].to_numpy(), df[label].to_numpy().astype(bool)
-    frozen = pd.read_csv(VAL_OPERATING_POINTS) if split == "test" else None  # Cho
+    p_val = pd.read_csv(VAL_PREDICTIONS, usecols=[SCORE_COLS["val"][label]]).iloc[:, 0].to_numpy()
     rows = []
     for frac in OPERATING_FRACS:
-        k = int(np.ceil(frac * len(p)))
-        thr = float(np.sort(p)[::-1][k - 1])  # same cutoff rule as models/score.py
-        if frozen is not None:  # Cho: never recompute the cutoff on the test scores
-            thr = float(frozen[(frozen.label == label) & np.isclose(frozen.top_frac, frac)].threshold.iloc[0])
+        k = int(np.ceil(frac * len(p_val)))
+        thr = float(np.sort(p_val)[::-1][k - 1])  # same cutoff rule as models/score.py, never recomputed on test
         flag = p >= thr
         tp = int((y & flag).sum())
         rows.append({"top_frac": frac, "threshold": thr, "recall": tp / y.sum(), "precision": tp / flag.sum(),
@@ -295,6 +338,7 @@ def _operating_points(label: str, split: str) -> pd.DataFrame:
 
 @st.cache_data
 def load_spec() -> dict:
+    """Load categories.json: the numeric feature list and categorical levels the models expect."""
     return json.loads((ART / "categories.json").read_text(encoding="utf-8"))
 
 
@@ -307,6 +351,7 @@ def contributions(label: str, rows: pd.DataFrame) -> pd.DataFrame:
 
 
 def drivers_text(contrib: pd.Series, values: pd.Series, n: int = 3) -> str:
+    """Text listing the top n features pushing risk up, each with its value."""
     top = contrib[contrib > 0].nlargest(n)
     if top.empty:
         return "—"
@@ -314,6 +359,7 @@ def drivers_text(contrib: pd.Series, values: pd.Series, n: int = 3) -> str:
 
 
 def group_stats(label: str, threshold: float, by: tuple[str, ...]) -> pd.DataFrame:
+    """Per-group flag rate, recall and precision on the active split (see _group_stats)."""
     return _group_stats(label, threshold, by, active_split())  # Cho: split is part of the cache key
 
 
@@ -339,6 +385,7 @@ def _group_stats(label: str, threshold: float, by: tuple[str, ...], split: str) 
 
 
 def time_recall(label: str, threshold: float) -> pd.DataFrame:
+    """Recall by time-to-transfer on the active split (see _time_recall)."""
     return _time_recall(label, threshold, active_split())  # Cho: split is part of the cache key
 
 

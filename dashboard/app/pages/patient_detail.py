@@ -12,12 +12,13 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 from common import (COMORBIDITIES, DRUG_CLASSES, HORIZONS, LABS, LOWERS, MUTED, RAISES, SERIES, admission_rows,
-                    active_split, contributions, drivers_available, fmt_value, icd_titles, load_admissions, load_data, load_thresholds, load_val, pretty,
+                    active_split, contributions, drivers_available, fmt_value, icd_titles, load_admissions, load_data, load_val, val_summary, pretty,
                     require_artifacts)
 
 require_artifacts()
+# ---- Load scored snapshots, thresholds and the full admission history ----
 df = load_val()
-thresholds = load_thresholds()
+thresholds = val_summary()
 admissions_all = load_admissions()
 DAY = pd.Timedelta(days=1)
 
@@ -64,6 +65,7 @@ def info_cards(items: list[tuple[str, str] | tuple[str, str, str]]) -> None:
 
 
 def diagnoses_table(hadm_id: int) -> pd.DataFrame:
+    """ICD codes with readable titles for one admission."""
     dx = admission_rows("diagnoses", hadm_id)
     titles = icd_titles()
     return pd.DataFrame({"ICD code": dx.icd_code.values,
@@ -117,6 +119,7 @@ with st.sidebar:
         st.session_state.pop("selected_snapshot", None)
     show_outcome = st.toggle("Show actual outcome (retrospective)", value=True)
 
+# ---- Page header for the selected patient ----
 adm = by_id.loc[hadm]
 patient_rows = df[df.subject_id == subject]
 sex = "M" if patient_rows.gender_male.iloc[0] else "F"
@@ -127,6 +130,7 @@ st.caption(f"Sex {sex} · admission #{order[hadm]} of {len(hadm_options)} on rec
 
 # fixed key: the expander keeps its identity (and the user's open/closed state) when the admission changes,
 # instead of being re-mounted, which briefly showed a stale second copy of the table
+# ---- Admission history table (click a row to switch admission) ----
 with st.expander(f"Admission history ({len(hadm_options)})", icon=":material/history:", expanded=True,
                  key="history_expander"):
     hist_table = pd.DataFrame({
@@ -164,6 +168,7 @@ with st.expander(f"Admission history ({len(hadm_options)})", icon=":material/his
 
 # ---- history-only admission ----------------------------------------------------------
 def render_history_only() -> None:
+    """Page body for an admission with no scored snapshots: show its history and why it was not scored."""
     if adm.in_cohort:
         reason = "it is in the study cohort but the patient was never on a ward at an 08:00 snapshot"
     else:
@@ -229,6 +234,7 @@ def render_history_only() -> None:
 
 # ---- scored admission ----------------------------------------------------------------
 def render_scored() -> None:
+    """Page body for a scored admission: risk over time, flags, drivers, labs and clinical record."""
     pt = df[df.hadm_id == hadm].sort_values("snapshot_time").reset_index(drop=True)
     last = pt.iloc[-1]
     st.caption(f"Admission {hadm} · {last.admission_type} via {last.admission_location} · "
@@ -298,9 +304,10 @@ def render_scored() -> None:
     # drivers
     st.subheader("What drives the score")
     day_labels = [f"Day {d:.1f}" for d in pt.day_of_stay]  # Cho: also used by the medication table below
-    if not drivers_available():  # Cho: test scores come from the train+val refit, which is not saved as a file
-        st.info("Risk drivers are not shown on the test split: they are computed from the saved train-only "
-                "model, so they would not match the test scores.")
+    if not drivers_available():  # Cho: neither tune.py's tuned model nor final_eval's refit is saved as a file
+        st.info("Risk drivers are not shown: the validation scores (tune.py) and test scores (final_eval.py) "
+                "come from models that are not saved, so drivers from the saved train-only model "
+                "would not match the scores.")
     else:
         default_i = len(pt) - 1
         if (snap := st.session_state.get("selected_snapshot")) is not None and (pt.snapshot_time == snap).any():
@@ -349,6 +356,7 @@ def render_scored() -> None:
             st.dataframe(diagnoses_table(hadm), hide_index=True, width="stretch")
 
 
+# ---- Dispatch: scored admission -> risk view, otherwise history only ----
 if hadm in scored:
     render_scored()
 else:
